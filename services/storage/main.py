@@ -23,11 +23,38 @@ async def register(pool, node_id, endpoint):
     )
 
 
+async def recover_replicas(pool, node_id):
+    async with pool.acquire() as conn:
+        lost = await conn.fetch("""
+            SELECT r.track_id, t.size_bytes FROM replicas r
+            JOIN tracks t ON t.id = r.track_id
+            WHERE r.node_id = $1 AND r.status = 'lost'
+        """, node_id)
+        for replica in lost:
+            track = replica["track_id"]
+            try:
+                with (root / str(track)).open("rb") as audio:
+                    if os.fstat(audio.fileno()).st_size != replica["size_bytes"]:
+                        continue
+            except OSError:
+                continue
+
+            async with conn.transaction():
+                await conn.fetchval("SELECT id FROM tracks WHERE id = $1 FOR UPDATE", track)
+                await conn.execute("""
+                    UPDATE replicas r SET status = 'active'
+                    WHERE r.track_id = $1 AND r.node_id = $2 AND r.status = 'lost'
+                      AND (SELECT count(*) FROM replicas
+                           WHERE track_id = $1 AND status = 'active') < 2
+                """, track, node_id)
+
+
 async def heartbeat(pool, node_id, endpoint):
     while True:
         await asyncio.sleep(5)
         try:
             await register(pool, node_id, endpoint)
+            await recover_replicas(pool, node_id)
         except Exception:
             logging.exception('Storage heartbeat failed')
 
@@ -44,6 +71,7 @@ async def lifespan(app):
         node_id = os.environ["NODE_ID"]
         endpoint = os.environ["NODE_ENDPOINT_URL"]
         await register(pool, node_id, endpoint)
+        await recover_replicas(pool, node_id)
         task = asyncio.create_task(heartbeat(pool, node_id, endpoint))
         try:
             yield

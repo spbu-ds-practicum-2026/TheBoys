@@ -87,14 +87,34 @@ services:
     volumes:
       - storage_3_data:/data
 
+  seed:
+    build:
+      context: .
+      dockerfile: services/storage/Dockerfile
+    command: ["python", "-m", "services.storage.seed_demo"]
+    restart: on-failure
+    environment:
+      <<: *storage_environment
+    depends_on:
+      storage:
+        condition: service_healthy
+      storage-2:
+        condition: service_healthy
+      storage-3:
+        condition: service_healthy
+    networks:
+      - theboys_net
+
   worker:
+    scale: 2
     build:
       context: .
       dockerfile: services/storage/Dockerfile
     command: ["python", "-m", "services.storage.repair_worker"]
     restart: unless-stopped
     environment:
-      <<: *storage_environment
+      INTERNAL_SECRET: ${INTERNAL_SECRET:-cluster-super-secret-key-32bytes}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-theboys_user}:${POSTGRES_PASSWORD:-theboys_secret_pass}@postgres:5432/${POSTGRES_DB:-theboys}
     depends_on:
       postgres:
         condition: service_healthy

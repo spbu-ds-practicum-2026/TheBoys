@@ -8,36 +8,68 @@ from uuid import UUID
 import asyncpg
 import httpx
 
+from services.storage.placement import placement_score
+
 
 async def main():
     audio = Path(__file__).with_name("demo.mp3").read_bytes()
     track = UUID(bytes=hashlib.sha256(audio).digest()[:16])
-    node = os.environ["NODE_ID"]
-    endpoint = os.environ["NODE_ENDPOINT_URL"]
     headers = {"X-Internal-Secret": os.environ["INTERNAL_SECRET"]}
-    async with httpx.AsyncClient(headers=headers) as client:
-        url = f"{endpoint}/blobs/{track}"
-        (await client.put(url, content=audio)).raise_for_status()
-        part = await client.get(url, headers={"Range": "bytes=1000-1999"})
-        if part.status_code != 206 or part.content != audio[1000:2000]:
-            raise RuntimeError("Storage did not return the requested MP3 bytes")
 
     conn = await asyncpg.connect(os.environ["DATABASE_URL"])
     try:
         async with conn.transaction():
-            await conn.execute(
+            inserted = await conn.fetchval(
                 """INSERT INTO tracks (id, title, artist, duration_s, size_bytes)
                    VALUES ($1, 'Boysic Demo', 'Boysic', 24, $2)
-                   ON CONFLICT (id) DO NOTHING""", track, len(audio),
+                   ON CONFLICT (id) DO NOTHING RETURNING id""", track, len(audio),
             )
-            await conn.execute(
+            active_ids = set()
+            known_ids = set()
+            if inserted is None:
+                await conn.fetchval("SELECT id FROM tracks WHERE id = $1 FOR UPDATE", track)
+                replicas = await conn.fetch("""
+                    SELECT node_id, status FROM replicas WHERE track_id = $1
+                """, track)
+                known_ids = {row["node_id"] for row in replicas}
+                active_ids = {row["node_id"] for row in replicas if row["status"] == "active"}
+                if len(active_ids) >= 2:
+                    print(f"Boysic Demo: {track} already in catalog")
+                    return
+
+            live_nodes = await conn.fetch("""
+                SELECT node_id, endpoint_url FROM node_registry
+                WHERE role = 'storage' AND status = 'alive'
+                  AND last_heartbeat >= now() - interval '15 seconds'
+            """)
+            if active_ids.difference(node["node_id"] for node in live_nodes):
+                print(f"Boysic Demo: {track} is awaiting replica recovery")
+                return
+            nodes = sorted(live_nodes, key=lambda node: (
+                node["node_id"] in active_ids,
+                node["node_id"] in known_ids,
+                placement_score(track, node["node_id"]),
+            ), reverse=True)[:2]
+            if len(nodes) < 2:
+                raise RuntimeError("At least two live storage nodes are required")
+
+            async with httpx.AsyncClient(headers=headers) as client:
+                for node in nodes:
+                    url = f"{node['endpoint_url']}/blobs/{track}"
+                    (await client.put(url, content=audio)).raise_for_status()
+                    part = await client.get(url, headers={"Range": "bytes=1000-1999"})
+                    if part.status_code != 206 or part.content != audio[1000:2000]:
+                        raise RuntimeError("Storage did not return the requested MP3 bytes")
+
+            await conn.executemany(
                 """INSERT INTO replicas (track_id, node_id) VALUES ($1, $2)
                    ON CONFLICT (track_id, node_id) DO UPDATE SET status = 'active'""",
-                track, node,
+                [(track, node["node_id"]) for node in nodes],
             )
     finally:
         await conn.close()
-    print(f"Boysic Demo: {track} on {node}, Range verified, catalog ready")
+    node_ids = ", ".join(node["node_id"] for node in nodes)
+    print(f"Boysic Demo: {track} on {node_ids}, Range verified, catalog ready")
 
 
 if __name__ == "__main__":
