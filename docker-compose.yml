@@ -93,7 +93,10 @@ services:
       dockerfile: services/storage/Dockerfile
     command: ["python", "-m", "services.storage.seed_demo"]
     restart: on-failure
+    volumes:
+      - ${MUSIC_CATALOG_DIR:-./services/storage}:/catalog:ro
     environment:
+      MUSIC_CATALOG_DIR: /catalog
       <<: *storage_environment
     depends_on:
       storage:

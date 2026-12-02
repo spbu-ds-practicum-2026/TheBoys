@@ -171,3 +171,41 @@ async def test_returning_storage_reactivates_only_two_intact_replicas(storage_db
     job = await repair_worker.claim(pool, "worker-one")
     await repair_worker.repair(pool, None, job)
     assert await pool.fetchval("SELECT status FROM jobs") == "completed"
+
+@pytest.mark.asyncio
+async def test_catalog_folder_publishes_multiple_tracks_once(storage_db, monkeypatch, tmp_path):
+    pool, dsn, settings = storage_db
+    (tmp_path / "catalog.csv").write_text(
+        "file,title,artist,duration_s\none.mp3,First,Artist A,10\ntwo.mp3,Second,Artist B,12\n",
+        encoding="utf-8",
+    )
+    files = {}
+    for filename in ("one.mp3", "two.mp3"):
+        (tmp_path / filename).write_bytes(filename.encode() * 500)
+
+    async def connect(dsn):
+        return await asyncpg.connect(dsn, server_settings=settings)
+
+    async def handle(request):
+        url = str(request.url)
+        if request.method == "PUT":
+            files[url] = await request.aread()
+            return httpx.Response(201)
+        return httpx.Response(206, content=files[url][1000:2000])
+
+    monkeypatch.setattr(seed_demo, "asyncpg", SimpleNamespace(connect=connect))
+    monkeypatch.setattr(seed_demo, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(handle), **kwargs),
+    ))
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    monkeypatch.setenv("INTERNAL_SECRET", "test")
+    monkeypatch.setenv("MUSIC_CATALOG_DIR", str(tmp_path))
+    await seed_demo.main()
+    await seed_demo.main()
+    rows = await pool.fetch("""
+        SELECT title, artist, duration_s, count(DISTINCT r.node_id)
+        FROM tracks t JOIN replicas r ON t.id = r.track_id
+        WHERE r.status = 'active' GROUP BY t.id ORDER BY title
+    """)
+    assert [tuple(row) for row in rows] == [("First", "Artist A", 10, 2), ("Second", "Artist B", 12, 2)]
+    assert len(files) == 4
