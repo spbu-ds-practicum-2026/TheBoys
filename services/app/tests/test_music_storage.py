@@ -1,4 +1,5 @@
 """Regression tests for music storage using an isolated PostgreSQL schema."""
+import hashlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,7 +39,8 @@ async def storage_db():
 
 
 @pytest.mark.asyncio
-async def test_seed_publishes_two_ranked_replicas_and_keeps_pair(storage_db, monkeypatch):
+@pytest.mark.parametrize("offline_first_holder", [False, True])
+async def test_seed_publishes_two_ranked_replicas_and_keeps_pair(storage_db, monkeypatch, tmp_path, offline_first_holder):
     pool, dsn, settings = storage_db
     monkeypatch.setenv("DATABASE_URL", dsn)
     monkeypatch.setenv("INTERNAL_SECRET", "test-secret")
@@ -72,11 +74,21 @@ async def test_seed_publishes_two_ranked_replicas_and_keeps_pair(storage_db, mon
     assert await pool.fetchval("SELECT count(*) FROM tracks") == 0
     assert await pool.fetchval("SELECT count(*) FROM replicas") == 0
 
+    first_holder = next(iter(files))
+    if offline_first_holder:
+        await pool.execute("UPDATE node_registry SET status='dead' WHERE node_id=$1", first_holder)
     fail_second_write = False
     await seed_demo.main()
     track = await pool.fetchval("SELECT id FROM tracks")
     candidates = ("storage", "storage-2", "storage-3")
-    expected = set(sorted(candidates, key=lambda node: placement_score(track, node))[-2:])
+    if offline_first_holder:
+        monkeypatch.setattr(storage, "root", tmp_path)
+        (tmp_path / str(track)).write_bytes(files[first_holder])
+        await storage.recover_replicas(pool, first_holder, startup=True)
+        assert not (tmp_path / str(track)).exists()
+        del files[first_holder]
+    available = [n for n in candidates if not offline_first_holder or n != first_holder]
+    expected = set(sorted(available, key=lambda node: placement_score(track, node))[-2:])
     assert set(files) == expected
     monkeypatch.setenv("NODE_ID", next(node for node in candidates if node not in expected))
     expected_visible_tracks = 1
@@ -152,6 +164,7 @@ async def test_returning_storage_reactivates_only_two_intact_replicas(storage_db
     assert await pool.fetchval("SELECT count(*) FROM replicas WHERE status = 'active'") == 0
 
     path.write_bytes(b"mp3!")
+    path.with_suffix(".sha256").write_bytes(hashlib.sha256(b"mp3!").digest())
     await storage.recover_replicas(pool, "storage")
     await storage.recover_replicas(pool, "storage-2")
     await storage.recover_replicas(pool, "storage-3")
@@ -171,3 +184,42 @@ async def test_returning_storage_reactivates_only_two_intact_replicas(storage_db
     job = await repair_worker.claim(pool, "worker-one")
     await repair_worker.repair(pool, None, job)
     assert await pool.fetchval("SELECT status FROM jobs") == "completed"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["empty-volume", "same-size-corruption"])
+async def test_fast_return_repairs_and_serves_two_full_files(storage_db, tmp_path, monkeypatch, damage):
+    pool, _, _ = storage_db
+    track = await add_track(pool, [("storage", "active"), ("storage-2", "active")])
+    audio = b"mp3!"
+    await pool.execute("UPDATE node_registry SET status='dead' WHERE node_id='storage-3'")
+    monkeypatch.setenv("INTERNAL_SECRET", "test")
+    monkeypatch.setattr(storage.app.state, "pool", pool, raising=False)
+    for node in ("storage", "storage-2"):
+        directory = tmp_path / node
+        directory.mkdir()
+        (directory / str(track)).write_bytes(audio)
+        (directory / f"{track}.sha256").write_bytes(hashlib.sha256(audio).digest())
+    path = directory / str(track)
+    if damage == "empty-volume":
+        path.unlink()
+        path.with_suffix(".sha256").unlink()
+    else:
+        path.write_bytes(bytes(len(audio)))
+    monkeypatch.setattr(storage, "root", directory)
+    await storage.recover_replicas(pool, "storage-2", startup=True)
+    job = await repair_worker.claim(pool, "worker-test")
+    assert job["track_id"] == track
+
+    async def route(request):
+        monkeypatch.setattr(storage, "root", tmp_path / request.url.host)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=storage.app)) as node_client:
+            return await node_client.request(request.method, str(request.url), headers=request.headers,
+                                             content=await request.aread())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(route), headers={"X-Internal-Secret": "test"}) as client:
+        await repair_worker.repair(pool, client, job)
+        nodes = await pool.fetch("SELECT node_id FROM replicas WHERE track_id=$1 AND status='active'", track)
+        assert len(nodes) == 2
+        for row in nodes:
+            response = await client.get(f"http://{row['node_id']}/blobs/{track}")
+            assert response.status_code == 200 and response.content == audio

@@ -96,11 +96,7 @@ services:
     environment:
       <<: *storage_environment
     depends_on:
-      storage:
-        condition: service_healthy
-      storage-2:
-        condition: service_healthy
-      storage-3:
+      postgres:
         condition: service_healthy
     networks:
       - theboys_net

@@ -23,30 +23,64 @@ async def register(pool, node_id, endpoint):
     )
 
 
-async def recover_replicas(pool, node_id):
-    async with pool.acquire() as conn:
-        lost = await conn.fetch("""
-            SELECT r.track_id, t.size_bytes FROM replicas r
-            JOIN tracks t ON t.id = r.track_id
-            WHERE r.node_id = $1 AND r.status = 'lost'
-        """, node_id)
-        for replica in lost:
-            track = replica["track_id"]
-            try:
-                with (root / str(track)).open("rb") as audio:
-                    if os.fstat(audio.fileno()).st_size != replica["size_bytes"]:
-                        continue
-            except OSError:
-                continue
+def intact(path, size, track):
+    try:
+        with path.open("rb") as audio:
+            if os.fstat(audio.fileno()).st_size != size:
+                return False
+            digest = hashlib.file_digest(audio, "sha256").digest()
+        checksum = path.with_suffix(".sha256")
+        if checksum.exists():
+            return checksum.read_bytes() == digest
+        # The original seed used the first 16 digest bytes as the track ID.
+        return digest[:16] == track.bytes
+    except FileNotFoundError:
+        return False
 
+
+async def recover_replicas(pool, node_id, *, startup=False):
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT track_id, status FROM replicas WHERE node_id = $1
+        """, node_id)
+        known_here = {row["track_id"] for row in rows}
+        candidates = {row["track_id"] for row in rows if startup or row["status"] == "lost"}
+        # A rolled-back seed can leave an immutable blob outside the catalog.
+        for path in root.glob("*"):
+            try:
+                track = UUID(path.name)
+            except ValueError:
+                continue
+            if str(track) == path.name and track not in known_here:
+                candidates.add(track)
+
+        for track in candidates:
             async with conn.transaction():
-                await conn.fetchval("SELECT id FROM tracks WHERE id = $1 FOR UPDATE", track)
+                size = await conn.fetchval("SELECT size_bytes FROM tracks WHERE id=$1 FOR UPDATE", track)
+                if size is None:
+                    continue
+                owners = await conn.fetch("""
+                    SELECT node_id, status FROM replicas WHERE track_id=$1
+                """, track)
+                active = {r["node_id"] for r in owners if r["status"] == "active"}
+                path = root / str(track)
+                known = {r["node_id"] for r in owners}
+                if node_id not in active and len(active) >= 2:
+                    if node_id not in known:
+                        path.unlink(missing_ok=True)
+                        path.with_suffix(".sha256").unlink(missing_ok=True)
+                    continue
+                if node_id in active and not startup:
+                    continue
+                if node_id not in known:
+                    continue
+                valid = await asyncio.to_thread(intact, path, size, track)
+                if not valid:
+                    path.unlink(missing_ok=True)
+                    path.with_suffix(".sha256").unlink(missing_ok=True)
                 await conn.execute("""
-                    UPDATE replicas r SET status = 'active'
-                    WHERE r.track_id = $1 AND r.node_id = $2 AND r.status = 'lost'
-                      AND (SELECT count(*) FROM replicas
-                           WHERE track_id = $1 AND status = 'active') < 2
-                """, track, node_id)
+                    UPDATE replicas SET status=$3 WHERE track_id=$1 AND node_id=$2
+                """, track, node_id, "active" if valid else "lost")
 
 
 async def heartbeat(pool, node_id, endpoint):
@@ -70,8 +104,8 @@ async def lifespan(app):
         app.state.pool = pool
         node_id = os.environ["NODE_ID"]
         endpoint = os.environ["NODE_ENDPOINT_URL"]
+        await recover_replicas(pool, node_id, startup=True)
         await register(pool, node_id, endpoint)
-        await recover_replicas(pool, node_id)
         task = asyncio.create_task(heartbeat(pool, node_id, endpoint))
         try:
             yield
@@ -141,6 +175,7 @@ async def write_blob(
                 if hashlib.file_digest(existing, "sha256").digest() != digest.digest():
                     raise HTTPException(409, "Track already contains different audio")
             return Response(status_code=204)
+        target.with_suffix(".sha256").write_bytes(digest.digest())
         return Response(status_code=201)
     finally:
         staging.unlink(missing_ok=True)
