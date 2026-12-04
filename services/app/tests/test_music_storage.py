@@ -223,3 +223,42 @@ async def test_fast_return_repairs_and_serves_two_full_files(storage_db, tmp_pat
         for row in nodes:
             response = await client.get(f"http://{row['node_id']}/blobs/{track}")
             assert response.status_code == 200 and response.content == audio
+
+@pytest.mark.asyncio
+async def test_retry_after_checksum_failure_survives_restart(storage_db, monkeypatch, tmp_path):
+    pool, dsn, settings = storage_db
+    track = await add_track(pool, [("storage", "active")])
+    audio = b"mp3!"
+    blob = tmp_path / str(track)
+    checksum = blob.with_suffix(".sha256")
+    monkeypatch.setattr(storage, "root", tmp_path)
+    monkeypatch.setenv("INTERNAL_SECRET", "test")
+    headers = {"X-Internal-Secret": "test"}
+    transport = httpx.ASGITransport(app=storage.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://storage", headers=headers) as client:
+        replace = Path.replace
+
+        def fail_checksum(path, target):
+            if target == checksum:
+                raise OSError("injected checksum failure")
+            return replace(path, target)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(Path, "replace", fail_checksum)
+            assert (await client.put(f"/blobs/{track}", content=audio)).status_code == 500
+        assert blob.read_bytes() == audio and not checksum.exists()
+        assert (await client.put(f"/blobs/{track}", content=audio)).status_code == 204
+        assert checksum.read_bytes() == hashlib.sha256(audio).digest()
+
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    monkeypatch.setenv("NODE_ID", "storage")
+    monkeypatch.setenv("NODE_ENDPOINT_URL", "http://storage")
+    create_pool = asyncpg.create_pool
+    monkeypatch.setattr(asyncpg, "create_pool", lambda *args, **kwargs: create_pool(
+        *args, server_settings=settings, **kwargs,
+    ))
+    async with storage.app.router.lifespan_context(storage.app):
+        assert await pool.fetchval("SELECT status FROM replicas WHERE track_id=$1", track) == "active"
+        async with httpx.AsyncClient(transport=transport, base_url="http://storage", headers=headers) as client:
+            response = await client.get(f"/blobs/{track}")
+            assert response.status_code == 200 and response.content == audio

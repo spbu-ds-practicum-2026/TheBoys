@@ -170,12 +170,20 @@ async def write_blob(
                 raise HTTPException(409, "Replication lease expired")
         try:
             os.link(staging, target)
+            status = 201
         except FileExistsError:
             with target.open("rb") as existing:
                 if hashlib.file_digest(existing, "sha256").digest() != digest.digest():
                     raise HTTPException(409, "Track already contains different audio")
-            return Response(status_code=204)
-        target.with_suffix(".sha256").write_bytes(digest.digest())
-        return Response(status_code=201)
+            status = 204
+        # Readers must see either the previous checksum or the complete new one.
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as checksum:
+            checksum_tmp = Path(checksum.name)
+        try:
+            checksum_tmp.write_bytes(digest.digest())
+            checksum_tmp.replace(target.with_suffix(".sha256"))
+        finally:
+            checksum_tmp.unlink(missing_ok=True)
+        return Response(status_code=status)
     finally:
         staging.unlink(missing_ok=True)
