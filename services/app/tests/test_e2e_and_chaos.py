@@ -48,7 +48,7 @@ STORAGE_NODE_TO_SERVICE = {
 
 
 def _get_nginx_url() -> str:
-    url = os.getenv("TEST_NGINX_URL")
+    url = os.getenv("TEST_NGINX_URL") or os.getenv("NGINX_URL")
     if not url:
         port = os.getenv("NGINX_PORT", "80")
         url = f"http://127.0.0.1:{port}"
@@ -224,13 +224,19 @@ async def test_e2e_dod_full_user_journey_and_security():
             bob_id, bob_cookie = await _register_and_login_cookie(bob_http, bob_login, bob_password)
             created_user_ids.append(bob_id)
 
-            # Web UI smoke check via Nginx
+            # Web UI smoke check via Nginx (including persistent player outside HTMX swap target, TR Scenario 3)
             music_page = await alice_http.get("/music", follow_redirects=False)
             assert music_page.status_code == 200
-            chats_page = await alice_http.get("/chats", follow_redirects=False)
-            assert chats_page.status_code == 200
+            assert 'id="player"' in music_page.text and 'id="catalog-root"' in music_page.text
+            chats_fragment = await alice_http.get(
+                "/chats",
+                headers={"HX-Request": "true"},
+                follow_redirects=False,
+            )
+            assert chats_fragment.status_code == 200
+            assert 'id="chats-root"' in chats_fragment.text and 'id="player"' not in chats_fragment.text
 
-            # 3. Scenario 2: Track catalog listing, case-insensitive search, empty search result
+            # 3. Scenario 2: Track catalog listing, case-insensitive search by title & artist, empty search result
             catalog_resp = await alice_http.get("/api/tracks")
             assert catalog_resp.status_code == 200
             tracks = catalog_resp.json()
@@ -238,10 +244,15 @@ async def test_e2e_dod_full_user_journey_and_security():
             target_track = tracks[0]
             track_id = target_track["id"]
 
-            query_part = target_track["title"][:4].lower()
-            found_resp = await alice_http.get("/api/tracks", params={"q": query_part})
-            assert found_resp.status_code == 200
-            assert any(t["id"] == track_id for t in found_resp.json())
+            title_query = target_track["title"][:4].lower()
+            found_by_title = await alice_http.get("/api/tracks", params={"q": title_query})
+            assert found_by_title.status_code == 200
+            assert any(t["id"] == track_id for t in found_by_title.json())
+
+            artist_query = target_track["artist"][:4].lower()
+            found_by_artist = await alice_http.get("/api/tracks", params={"q": artist_query})
+            assert found_by_artist.status_code == 200
+            assert any(t["id"] == track_id for t in found_by_artist.json())
 
             empty_resp = await alice_http.get("/api/tracks", params={"q": f"no_such_track_{suffix}"})
             assert empty_resp.status_code == 200
@@ -269,12 +280,46 @@ async def test_e2e_dod_full_user_journey_and_security():
             alice_ws_headers = {"Origin": origin, "Cookie": f"session={alice_cookie}"}
             bob_ws_headers = {"Origin": origin, "Cookie": f"session={bob_cookie}"}
 
+            live_app_nodes = await conn.fetchval(
+                """
+                SELECT count(*) FROM node_registry
+                WHERE role = 'app' AND status = 'alive'
+                  AND last_heartbeat >= now() - interval '30 seconds';
+                """
+            )
+
             async with _ws_connect(ws_url, alice_ws_headers) as alice_ws:
                 await _recv_until(alice_ws, lambda ev: ev.get("type") == "dialog_sync")
+                alice_node_id = await conn.fetchval(
+                    "SELECT node_id FROM sessions WHERE user_id = $1 ORDER BY last_seen DESC LIMIT 1;",
+                    alice_id,
+                )
 
-                async with _ws_connect(ws_url, bob_ws_headers) as bob_ws:
-                    await _recv_until(bob_ws, lambda ev: ev.get("type") == "dialog_sync")
+                # When >= 2 app nodes are live, land Bob on a DIFFERENT app node to exercise real
+                # inter-node POST /internal/deliver across containers (TR Technical Scenario 4).
+                bob_ws = None
+                bob_node_id = None
+                for attempt in range(12 if (live_app_nodes or 0) >= 2 else 1):
+                    candidate = await _ws_connect(ws_url, bob_ws_headers)
+                    await _recv_until(candidate, lambda ev: ev.get("type") == "dialog_sync")
+                    bob_node_id = await conn.fetchval(
+                        "SELECT node_id FROM sessions WHERE user_id = $1 ORDER BY last_seen DESC LIMIT 1;",
+                        bob_id,
+                    )
+                    if (live_app_nodes or 0) < 2 or bob_node_id != alice_node_id or attempt == 11:
+                        bob_ws = candidate
+                        break
+                    await candidate.close()
+                    await asyncio.sleep(0.1)
 
+                assert bob_ws is not None
+                if (live_app_nodes or 0) >= 2:
+                    assert bob_node_id != alice_node_id, (
+                        f"Expected Bob to connect to a distinct app node for cross-node delivery "
+                        f"(alice={alice_node_id}, bob={bob_node_id})"
+                    )
+
+                try:
                     # Online status while Bob is connected
                     status_online = await alice_http.get(f"/api/users/{bob_id}/status")
                     assert status_online.status_code == 200
@@ -394,6 +439,8 @@ async def test_e2e_dod_full_user_journey_and_security():
                         lambda ev: ev.get("type") == "history" and ev.get("conversation_id") == conversation_id,
                     )
                     assert [m["seq"] for m in history["messages"]] == [1, 2]
+                finally:
+                    await bob_ws.close()
 
                 # After Bob closes his tab/WS, session is removed and Alice observes offline status
                 offline_confirmed = False
@@ -496,7 +543,7 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
 
             # Inject failure: stop one storage container holding a replica
             stop_proc = subprocess.run(
-                ["docker", "compose", "stop", victim_service],
+                ["docker", "compose", "stop", "-t", "2", victim_service],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -676,20 +723,20 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
             job_id = await conn.fetchval(
                 """
                 INSERT INTO jobs (task_type, track_id, status, worker_id, fencing_token, lease_until)
-                VALUES ('replicate', $1, 'running', $2, 1, now() + interval '6 seconds')
+                VALUES ('replicate', $1, 'running', $2, 1, now() + interval '8 seconds')
                 RETURNING id;
                 """,
                 tmp_track_id,
                 w1_id,
             )
 
-        # Crash worker #1 while it holds the lease
+        # Crash worker #1 abruptly (1s timeout < 8s lease) so it cannot renew or reclaim its own job
         stopped_worker_cid = w1_cid
         stopped_worker_id = w1_id
-        stop_w1 = subprocess.run(["docker", "stop", w1_cid], capture_output=True, text=True, timeout=20)
+        stop_w1 = subprocess.run(["docker", "stop", "-t", "1", w1_cid], capture_output=True, text=True, timeout=20)
         assert stop_w1.returncode == 0, f"Failed to stop worker container {w1_cid}: {stop_w1.stderr}"
 
-        # Wait for lease expiration (~6s) and takeover by surviving worker #2
+        # Wait for lease expiration (~8s) and takeover by surviving worker #2
         completed_row = None
         deadline = time.monotonic() + 40.0
         while time.monotonic() < deadline:

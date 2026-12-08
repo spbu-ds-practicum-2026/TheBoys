@@ -97,11 +97,16 @@ pytest services/app/tests/ -v
 # 2. Запуск клиентских JS-тестов (Node.js):
 node --test services/app/tests/js/*.test.mjs
 
-# 3. Запуск полного набора live-тестов (PostgreSQL, Nginx, хранилище, конкурентность, failover):
+# 3. Запуск полного набора live-тестов (PostgreSQL, Nginx, хранилище, E2E и chaos):
 # Требуются запущенные сервисы: docker compose up -d
 TEST_DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys" \
 TEST_NGINX_URL="http://127.0.0.1:80" \
+NGINX_URL="http://127.0.0.1:80" \
 pytest services/app/tests/ -v
+
+# 4. Запуск live PostgreSQL тестов конкурентности и failover (требуют DATABASE_URL):
+DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys" \
+pytest services/app/tests/test_cross_node_concurrency.py services/app/tests/test_failover_and_reconnection.py -k "live_postgres" -v
 ```
 
 ---

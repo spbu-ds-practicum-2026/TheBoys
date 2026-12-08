@@ -719,7 +719,7 @@ async def test_migration_0002_atomic_rollback_on_conflicting_data_live():
 # ============================================================================
 
 def get_nginx_url():
-    url = os.getenv("TEST_NGINX_URL")
+    url = os.getenv("TEST_NGINX_URL") or os.getenv("NGINX_URL")
     if not url:
         port = os.getenv("NGINX_PORT", "80")
         url = f"http://127.0.0.1:{port}"

@@ -48,13 +48,22 @@ jobs:
           python -m infra.postgres.migrate apply
           python -m infra.postgres.migrate status
 
-      - name: Run Python test suite
+      - name: Run Python test suite (unit, contract & TEST_DATABASE_URL live tests)
         env:
           INTERNAL_SECRET: "ci-dummy-internal-secret-32bytes"
           SESSION_SECRET: "ci-dummy-session-secret-32bytes"
           TEST_DATABASE_URL: "postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys"
         run: |
           pytest services/app/tests/ -v
+
+      - name: Run live PostgreSQL cross-node concurrency & failover tests
+        env:
+          INTERNAL_SECRET: "ci-dummy-internal-secret-32bytes"
+          SESSION_SECRET: "ci-dummy-session-secret-32bytes"
+          DATABASE_URL: "postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys"
+          TEST_DATABASE_URL: "postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys"
+        run: |
+          pytest services/app/tests/test_cross_node_concurrency.py services/app/tests/test_failover_and_reconnection.py -k "live_postgres" -v
 
   js-tests:
     name: Client JavaScript Tests
@@ -130,12 +139,14 @@ jobs:
           curl -fsS "http://127.0.0.1:${NGINX_PORT}/health" >/dev/null
           docker compose wait seed
 
-      - name: Run live infrastructure, E2E and chaos tests
+      - name: Run live infrastructure, dynamic scaling, E2E and chaos tests
         env:
           TEST_DATABASE_URL: "postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys"
           TEST_NGINX_URL: "http://127.0.0.1:8080"
+          NGINX_URL: "http://127.0.0.1:8080"
         run: |
           pytest services/app/tests/test_infra.py services/app/tests/test_e2e_and_chaos.py -v
+          pytest services/app/tests/test_failover_and_reconnection.py -k "nginx_dynamic_scaling" -v
 
       - name: Dump logs on failure
         if: failure()
