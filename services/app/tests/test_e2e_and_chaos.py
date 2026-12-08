@@ -13,6 +13,7 @@ Strict environment separation:
 """
 
 import asyncio
+import hashlib
 import inspect
 import json
 import os
@@ -207,11 +208,16 @@ async def test_e2e_dod_full_user_journey_and_security():
             assert stored_hash, "password_hash must not be empty"
             assert alice_password not in stored_hash, "Plaintext password must never appear in password_hash"
 
-            wrong_pw = await alice_http.post(
-                "/api/login",
-                json={"login": alice_login, "password": "wrong-password"},
-            )
-            assert wrong_pw.status_code == 401, f"Expected 401 on wrong password, got {wrong_pw.status_code}"
+            # Verify wrong password in a fresh guest session fails and keeps session unauthenticated
+            async with httpx.AsyncClient(base_url=nginx_url, timeout=10.0, trust_env=False) as guest_http:
+                wrong_pw = await guest_http.post(
+                    "/api/login",
+                    json={"login": alice_login, "password": "wrong-password"},
+                )
+                assert wrong_pw.status_code == 401, f"Expected 401 on wrong password, got {wrong_pw.status_code}"
+                assert not guest_http.cookies.get("session"), "Failed login must not issue a session cookie"
+                guest_check = await guest_http.get("/api/tracks")
+                assert guest_check.status_code == 401, "Session must remain guest (401) after wrong password"
 
             good_login = await alice_http.post(
                 "/api/login",
@@ -428,17 +434,60 @@ async def test_e2e_dod_full_user_journey_and_security():
                     assert synced_dialog["last_seq"] == 2
                     assert synced_dialog["unread_count"] == 0
 
+                    # Bob replies to Alice across app nodes (seq=3) and both verify identical history
+                    msg3_id = str(uuid4())
+                    reply_body = f"Да, слышно ({suffix})"
+                    await bob_ws.send(json.dumps({
+                        "type": "send_message",
+                        "client_msg_id": msg3_id,
+                        "conversation_id": conversation_id,
+                        "kind": "text",
+                        "payload": {"text": reply_body},
+                    }))
+                    ack3 = await _recv_until(
+                        bob_ws,
+                        lambda ev: ev.get("type") == "ack" and ev.get("client_msg_id") == msg3_id,
+                    )
+                    assert ack3["seq"] == 3
+
+                    alice_msg3 = await _recv_until(
+                        alice_ws,
+                        lambda ev: ev.get("type") == "message"
+                        and ev.get("conversation_id") == conversation_id
+                        and ev.get("seq") == 3,
+                    )
+                    assert alice_msg3["payload"]["text"] == reply_body
+
                     await bob_ws.send(json.dumps({
                         "type": "sync",
                         "conversation_id": conversation_id,
-                        "before_seq": 3,
+                        "before_seq": 4,
                         "limit": 10,
                     }))
-                    history = await _recv_until(
+                    bob_history = await _recv_until(
                         bob_ws,
                         lambda ev: ev.get("type") == "history" and ev.get("conversation_id") == conversation_id,
                     )
-                    assert [m["seq"] for m in history["messages"]] == [1, 2]
+
+                    await alice_ws.send(json.dumps({
+                        "type": "sync",
+                        "conversation_id": conversation_id,
+                        "before_seq": 4,
+                        "limit": 10,
+                    }))
+                    alice_history = await _recv_until(
+                        alice_ws,
+                        lambda ev: ev.get("type") == "history" and ev.get("conversation_id") == conversation_id,
+                    )
+
+                    expected_seq = [1, 2, 3]
+                    assert [m["seq"] for m in bob_history["messages"]] == expected_seq
+                    assert [m["seq"] for m in alice_history["messages"]] == expected_seq
+                    assert [
+                        (m["seq"], m["sender_id"], m["kind"], m["payload"]) for m in alice_history["messages"]
+                    ] == [
+                        (m["seq"], m["sender_id"], m["kind"], m["payload"]) for m in bob_history["messages"]
+                    ], "Alice and Bob must observe identical conversation history"
                 finally:
                     await bob_ws.close()
 
@@ -532,14 +581,20 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
         async with httpx.AsyncClient(base_url=nginx_url, timeout=15.0, trust_env=False) as client:
             user_id, _ = await _register_and_login_cookie(client, test_login, test_password)
 
-            # Capture reference audio slice before fault injection
-            ref_resp = await client.get(
+            # Capture full reference MP3 and initial prefix before fault injection
+            full_resp = await client.get(f"/api/tracks/{track_id}/stream")
+            assert full_resp.status_code == 200
+            full_audio = full_resp.content
+            assert len(full_audio) > 2000
+            expected_sha256 = hashlib.sha256(full_audio).hexdigest()
+
+            head_resp = await client.get(
                 f"/api/tracks/{track_id}/stream",
-                headers={"Range": "bytes=500-1499"},
+                headers={"Range": "bytes=0-999"},
             )
-            assert ref_resp.status_code == 206
-            ref_bytes = ref_resp.content
-            assert len(ref_bytes) == 1000
+            assert head_resp.status_code == 206
+            head_bytes = head_resp.content
+            assert head_bytes == full_audio[:1000]
 
             # Inject failure: stop one storage container holding a replica
             stop_proc = subprocess.run(
@@ -550,20 +605,22 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
             )
             assert stop_proc.returncode == 0, f"Failed to stop {victim_service}: {stop_proc.stderr}"
 
-            # Immediate playback failover: client repeats Range request and gets exact bytes from surviving replica
+            # Immediate playback failover: request continuation from byte 1000 and verify byte-exact reassembly
             failover_ok = False
             last_status = None
             for _ in range(5):
                 resp = await client.get(
                     f"/api/tracks/{track_id}/stream",
-                    headers={"Range": "bytes=500-1499"},
+                    headers={"Range": "bytes=1000-"},
                 )
                 last_status = resp.status_code
-                if resp.status_code == 206 and resp.content == ref_bytes:
+                if resp.status_code == 206 and (head_bytes + resp.content) == full_audio:
                     failover_ok = True
                     break
                 await asyncio.sleep(0.5)
-            assert failover_ok, f"Audio Range failover failed after stopping {victim_service} (last HTTP {last_status})"
+            assert failover_ok, (
+                f"Audio Range failover reassembly failed after stopping {victim_service} (last HTTP {last_status})"
+            )
 
             # Wait for live workers to detect heartbeat timeout (>30s) and restore 2nd replica on standby node
             repaired = False
@@ -599,13 +656,28 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
             )
             assert completed_jobs >= 1, "Expected at least one completed 'replicate' job in PostgreSQL"
 
-            # Verify Range streaming still returns exact bytes after repair
-            after_repair = await client.get(
-                f"/api/tracks/{track_id}/stream",
-                headers={"Range": "bytes=500-1499"},
-            )
-            assert after_repair.status_code == 206
-            assert after_repair.content == ref_bytes
+            # Verify full blob integrity on the newly replicated target node (SHA-256) and via Nginx
+            target_service = STORAGE_NODE_TO_SERVICE.get(expected_target)
+            if target_service:
+                verify_hash_script = "\n".join([
+                    "import hashlib",
+                    "from pathlib import Path",
+                    f"data = (Path('/data') / '{track_id}').read_bytes()",
+                    f"assert hashlib.sha256(data).hexdigest() == '{expected_sha256}', 'Restored replica checksum mismatch'",
+                ])
+                verify_proc = subprocess.run(
+                    ["docker", "compose", "exec", "-T", target_service, "python", "-c", verify_hash_script],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert verify_proc.returncode == 0, (
+                    f"Restored replica on {target_service} failed SHA-256 verification: {verify_proc.stderr}"
+                )
+
+            after_repair = await client.get(f"/api/tracks/{track_id}/stream")
+            assert after_repair.status_code == 200
+            assert after_repair.content == full_audio
     finally:
         if victim_service:
             subprocess.run(
