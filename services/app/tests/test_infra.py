@@ -204,6 +204,124 @@ def test_docker_compose_and_dockerignore_compliance():
     assert ".env" in ignore_content
 
 
+def test_docker_compose_full_cluster_topology():
+    """
+    Verify the full distributed cluster topology in docker-compose.yml per TR:
+    - >= 2 interchangeable app nodes with healthcheck and no exposed host ports;
+    - >= 3 storage nodes with distinct NODE_ID, endpoint URLs, isolated volumes,
+      healthchecks, and no exposed host ports;
+    - >= 2 repair workers running services.storage.repair_worker without host ports;
+    - idempotent seed service waiting for healthy postgres and all storage nodes;
+    - nginx reverse proxy waiting for healthy app nodes with its own healthcheck;
+    - non-root storage container image definition.
+    """
+    import yaml
+
+    compose_file = REPO_ROOT / "docker-compose.yml"
+    compose = yaml.safe_load(compose_file.read_text(encoding="utf-8"))
+    services = compose.get("services", {})
+    top_volumes = set((compose.get("volumes") or {}).keys())
+
+    required_services = {
+        "postgres",
+        "app",
+        "storage",
+        "storage-2",
+        "storage-3",
+        "seed",
+        "worker",
+        "nginx",
+    }
+    missing = required_services - set(services.keys())
+    assert not missing, f"Missing required services in docker-compose.yml: {sorted(missing)}"
+
+    # 1. App nodes: >= 2 instances, healthcheck, waits for healthy postgres, no direct host ports
+    app_svc = services["app"]
+    assert int(app_svc.get("scale", 1)) >= 2, "Service 'app' must have scale >= 2 by default"
+    assert "healthcheck" in app_svc, "Service 'app' must define a healthcheck"
+    assert not app_svc.get("ports"), "Service 'app' must not publish ports directly (only via Nginx)"
+    assert app_svc.get("depends_on", {}).get("postgres", {}).get("condition") == "service_healthy"
+
+    # 2. Storage cluster: >= 3 nodes, distinct NODE_ID/endpoints/volumes, healthcheck, no host ports
+    storage_names = ["storage", "storage-2", "storage-3"]
+    seen_node_ids = set()
+    seen_endpoints = set()
+    seen_volumes = set()
+    for name in storage_names:
+        svc = services[name]
+        env = svc.get("environment", {})
+        node_id = env.get("NODE_ID")
+        endpoint = env.get("NODE_ENDPOINT_URL")
+        assert node_id, f"Storage service '{name}' must define NODE_ID"
+        assert endpoint, f"Storage service '{name}' must define NODE_ENDPOINT_URL"
+        seen_node_ids.add(node_id)
+        seen_endpoints.add(endpoint)
+
+        assert "healthcheck" in svc, f"Storage service '{name}' must define a healthcheck"
+        assert not svc.get("ports"), f"Storage service '{name}' must not expose host ports"
+        assert svc.get("depends_on", {}).get("postgres", {}).get("condition") == "service_healthy"
+
+        vols = svc.get("volumes") or []
+        assert len(vols) >= 1, f"Storage service '{name}' must mount a persistent volume"
+        vol_name = str(vols[0]).split(":", 1)[0]
+        assert vol_name in top_volumes, f"Volume '{vol_name}' for '{name}' must be declared in top-level volumes"
+        seen_volumes.add(vol_name)
+
+    assert len(seen_node_ids) == len(storage_names), f"Storage NODE_IDs must be unique: {seen_node_ids}"
+    assert len(seen_endpoints) == len(storage_names), f"Storage endpoints must be unique: {seen_endpoints}"
+    assert len(seen_volumes) == len(storage_names), f"Storage volumes must be isolated: {seen_volumes}"
+
+    # 3. Repair workers: >= 2 instances, no host ports
+    worker_svc = services["worker"]
+    assert int(worker_svc.get("scale", 1)) >= 2, "Service 'worker' must have scale >= 2 per TR"
+    assert not worker_svc.get("ports"), "Service 'worker' must not expose host ports"
+    worker_cmd = " ".join(worker_svc.get("command", []))
+    assert "services.storage.repair_worker" in worker_cmd
+    assert worker_svc.get("depends_on", {}).get("postgres", {}).get("condition") == "service_healthy"
+
+    # 4. Seed service: one-shot (on-failure), waits for healthy postgres + all storage nodes
+    seed_svc = services["seed"]
+    seed_cmd = " ".join(seed_svc.get("command", []))
+    assert "services.storage.seed_demo" in seed_cmd
+    assert seed_svc.get("restart") == "on-failure", "Seed service should use restart: on-failure"
+    seed_deps = seed_svc.get("depends_on", {})
+    for dep in ("postgres", "storage", "storage-2", "storage-3"):
+        assert seed_deps.get(dep, {}).get("condition") == "service_healthy", (
+            f"Seed service must wait for '{dep}' to be service_healthy before seeding"
+        )
+    assert "NODE_ID" not in seed_svc.get("environment", {}), (
+        "Seed service should not inherit storage NODE_ID"
+    )
+
+    # 5. Nginx: waits for healthy app, defines healthcheck
+    nginx_svc = services["nginx"]
+    assert "healthcheck" in nginx_svc, "Service 'nginx' must define a healthcheck"
+    assert nginx_svc.get("depends_on", {}).get("app", {}).get("condition") == "service_healthy", (
+        "Nginx must wait for healthy app instances on startup"
+    )
+
+    # 6. Storage Dockerfile security audit (non-root user)
+    storage_dockerfile = REPO_ROOT / "services" / "storage" / "Dockerfile"
+    assert storage_dockerfile.exists(), "services/storage/Dockerfile must exist"
+    storage_df_content = storage_dockerfile.read_text(encoding="utf-8")
+    assert re.search(r"^\s*USER\s+(?!root\b)\S+", storage_df_content, re.MULTILINE), (
+        "services/storage/Dockerfile must run as a non-root user"
+    )
+
+    # 7. CI workflow sample covers Python+Postgres, JS tests, both Dockerfiles, and live E2E
+    ci_sample = REPO_ROOT / "infra" / "ci-workflow-sample.yml"
+    assert ci_sample.exists(), "infra/ci-workflow-sample.yml must exist"
+    ci_text = ci_sample.read_text(encoding="utf-8")
+    ci_cfg = yaml.safe_load(ci_text)
+    assert isinstance(ci_cfg, dict) and "jobs" in ci_cfg
+    assert "postgres:16-alpine" in ci_text
+    assert "services/app/Dockerfile" in ci_text
+    assert "services/storage/Dockerfile" in ci_text
+    assert "services/app/tests/js/*.test.mjs" in ci_text
+    assert "test_e2e_and_chaos.py" in ci_text
+    assert "nginx:1.30.7-alpine" in ci_text
+
+
 # ============================================================================
 # 2. Live PostgreSQL Execution Tests (with Savepoints & Rollback Isolation)
 # ============================================================================
@@ -791,9 +909,150 @@ def test_nginx_dynamic_scaling_and_failover():
             )
 
 
+# ============================================================================
+# 4. Live Full-Cluster Registry & Seed Idempotency Tests
+# ============================================================================
+
+@pytest.mark.asyncio
+async def test_live_cluster_registry_and_replicas():
+    """
+    Live verification of the full Docker Compose cluster in PostgreSQL:
+    - node_registry has >= 2 live app nodes, >= 3 live storage nodes, and >= 2 live workers;
+    - seeded catalog contains at least one track;
+    - every track in the catalog has exactly 2 active replicas on distinct live storage nodes.
+    """
+    db_url = get_test_db_url()
+    if not db_url:
+        pytest.skip("TEST_DATABASE_URL / DATABASE_URL not set; skipping live cluster registry test")
+
+    try:
+        res = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            pytest.skip("Docker Compose CLI check failed; skipping live full-cluster test")
+    except (FileNotFoundError, subprocess.SubprocessError) as e:
+        pytest.skip(f"Docker Compose CLI not found: {e}")
+
+    ps_cluster = subprocess.run(
+        ["docker", "compose", "ps", "-q", "storage"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if ps_cluster.returncode != 0 or not ps_cluster.stdout.strip():
+        pytest.skip("Docker Compose cluster is not running; start with 'docker compose up -d' first")
+
+    try:
+        conn = await connect_async_pg(db_url)
+    except Exception as e:
+        pytest.skip(f"Could not connect to live PostgreSQL at {db_url}: {e}")
+
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT role, count(*) AS cnt
+            FROM node_registry
+            WHERE status = 'alive'
+              AND last_heartbeat >= now() - interval '30 seconds'
+            GROUP BY role;
+            """
+        )
+        counts = {row["role"]: row["cnt"] for row in rows}
+
+        assert counts.get("app", 0) >= 2, f"Expected >= 2 live app nodes, found: {counts}"
+        assert counts.get("storage", 0) >= 3, f"Expected >= 3 live storage nodes, found: {counts}"
+        assert counts.get("worker", 0) >= 2, f"Expected >= 2 live worker nodes, found: {counts}"
+
+        tracks = await conn.fetch("SELECT id, title FROM tracks;")
+        assert len(tracks) >= 1, "Expected at least 1 seeded track in catalog"
+
+        for track in tracks:
+            active_replicas = await conn.fetch(
+                """
+                SELECT r.node_id
+                FROM replicas r
+                JOIN node_registry n ON n.node_id = r.node_id
+                WHERE r.track_id = $1
+                  AND r.status = 'active'
+                  AND n.role = 'storage'
+                  AND n.status = 'alive'
+                  AND n.last_heartbeat >= now() - interval '30 seconds';
+                """,
+                track["id"],
+            )
+            node_ids = {row["node_id"] for row in active_replicas}
+            assert len(node_ids) == 2, (
+                f"Track {track['id']} ({track['title']}) must have 2 active replicas on distinct live storage nodes, "
+                f"found {len(node_ids)}: {node_ids}"
+            )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_seed_idempotency_live():
+    """
+    Live verification that re-running the 'seed' service is strictly idempotent (TR):
+    - does not create duplicate tracks in PostgreSQL;
+    - keeps exactly 2 active replicas per track.
+    """
+    db_url = get_test_db_url()
+    if not db_url:
+        pytest.skip("TEST_DATABASE_URL / DATABASE_URL not set; skipping live seed idempotency test")
+
+    try:
+        res = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            pytest.skip("Docker Compose CLI check failed")
+    except (FileNotFoundError, subprocess.SubprocessError) as e:
+        pytest.skip(f"Docker Compose CLI not found: {e}")
+
+    ps_storage = subprocess.run(
+        ["docker", "compose", "ps", "-q", "storage"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if ps_storage.returncode != 0 or not ps_storage.stdout.strip():
+        pytest.skip("Storage containers are not running; start the stack with 'docker compose up -d' first")
+
+    try:
+        conn = await connect_async_pg(db_url)
+    except Exception as e:
+        pytest.skip(f"Could not connect to live PostgreSQL at {db_url}: {e}")
+
+    try:
+        tracks_before = await conn.fetchval("SELECT count(*) FROM tracks;")
+        replicas_before = await conn.fetchval("SELECT count(*) FROM replicas WHERE status = 'active';")
+        if tracks_before < 1:
+            pytest.skip("Initial seed has not populated any tracks yet")
+
+        rerun = subprocess.run(
+            ["docker", "compose", "run", "--rm", "--no-deps", "seed"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert rerun.returncode == 0, (
+            f"Idempotent seed re-run failed (exit {rerun.returncode}):\n"
+            f"stdout: {rerun.stdout}\nstderr: {rerun.stderr}"
+        )
+
+        tracks_after = await conn.fetchval("SELECT count(*) FROM tracks;")
+        replicas_after = await conn.fetchval("SELECT count(*) FROM replicas WHERE status = 'active';")
+        assert tracks_after == tracks_before, (
+            f"Re-running seed must not duplicate tracks: before={tracks_before}, after={tracks_after}"
+        )
+        assert replicas_after == replicas_before, (
+            f"Re-running seed must preserve active replica count: before={replicas_before}, after={replicas_after}"
+        )
+    finally:
+        await conn.close()
+
+
 if __name__ == "__main__":
     test_nginx_config_rules()
     test_postgres_schema_entities_and_constraints()
     test_migrations_structure_and_atomic_execution()
     test_docker_compose_and_dockerignore_compliance()
+    test_docker_compose_full_cluster_topology()
     print("All static infrastructure tests passed successfully!")
