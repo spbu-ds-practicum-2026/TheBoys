@@ -3,7 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import httpx
@@ -262,3 +262,89 @@ async def test_retry_after_checksum_failure_survives_restart(storage_db, monkeyp
         async with httpx.AsyncClient(transport=transport, base_url="http://storage", headers=headers) as client:
             response = await client.get(f"/blobs/{track}")
             assert response.status_code == 200 and response.content == audio
+
+
+@pytest.mark.asyncio
+async def test_hash_placement_selects_explicit_distinct_pairs_for_fixed_tracks(storage_db, monkeypatch):
+    """
+    Verify deterministic hash-based placement across 3 live storage nodes using two fixed
+    track IDs with explicitly hardcoded (independent of placement_score) distinct holder pairs:
+    - Track 1 -> {"storage", "storage-2"} (excluding "storage-3")
+    - Track 2 -> {"storage-3", "storage"} (excluding "storage-2")
+    Checks both HTTP PUT file write targets and active rows in the replicas table.
+    """
+    pool, dsn, settings = storage_db
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    monkeypatch.setenv("INTERNAL_SECRET", "test-secret")
+
+    # Precomputed fixed audio payloads and their SHA-256[:16] UUIDs + expected holder pairs
+    # across live nodes ("storage", "storage-2", "storage-3") — explicitly fixed without
+    # calling placement_score so regressions in placement_score cannot mask themselves.
+    fixtures = [
+        (
+            UUID("27eafd39-388f-2df9-a70a-ca06a70c6a2e"),
+            b"boysic-hash-placement-sample-04-" * 80,
+            {"storage", "storage-2"},
+        ),
+        (
+            UUID("7bc3313a-f077-3a68-beda-298c8344e021"),
+            b"boysic-hash-placement-sample-01-" * 80,
+            {"storage-3", "storage"},
+        ),
+    ]
+    assert fixtures[0][2] != fixtures[1][2]
+
+    written_by_track: dict[UUID, dict[str, bytes]] = {}
+
+    async def connect(connect_dsn):
+        return await asyncpg.connect(connect_dsn, server_settings=settings)
+
+    async def handle(request):
+        node = request.url.host
+        prefix = "/blobs/"
+        assert request.url.path.startswith(prefix), f"Unexpected storage path: {request.url.path}"
+        tid = UUID(request.url.path[len(prefix):])
+        if request.method == "PUT":
+            written_by_track.setdefault(tid, {})[node] = await request.aread()
+            return httpx.Response(201)
+        assert request.method == "GET"
+        assert request.headers["Range"] == "bytes=1000-1999"
+        return httpx.Response(206, content=written_by_track[tid][node][1000:2000])
+
+    monkeypatch.setattr(seed_demo, "asyncpg", SimpleNamespace(connect=connect))
+    monkeypatch.setattr(seed_demo, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), **kwargs,
+        ),
+    ))
+
+    for expected_tid, payload, _ in fixtures:
+        monkeypatch.setattr(
+            seed_demo,
+            "Path",
+            lambda *_args, data=payload: SimpleNamespace(
+                with_name=lambda _name: SimpleNamespace(read_bytes=lambda: data),
+            ),
+        )
+        await seed_demo.main()
+        exists = await pool.fetchval("SELECT true FROM tracks WHERE id = $1", expected_tid)
+        assert exists is True, f"Expected fixed track ID {expected_tid} to be inserted into tracks"
+
+    for expected_tid, payload, expected_pair in fixtures:
+        # 1. Verify exact HTTP PUT file write recipients (and payload integrity)
+        track_writes = written_by_track.get(expected_tid, {})
+        assert set(track_writes.keys()) == expected_pair, (
+            f"Track {expected_tid}: expected PUT writes on {expected_pair}, got {set(track_writes.keys())}"
+        )
+        for node, data in track_writes.items():
+            assert data == payload, f"Track {expected_tid}: payload mismatch on {node}"
+
+        # 2. Verify exact 2 active replica rows in PostgreSQL
+        rows = await pool.fetch(
+            "SELECT node_id, status FROM replicas WHERE track_id = $1",
+            expected_tid,
+        )
+        active_nodes = {row["node_id"] for row in rows if row["status"] == "active"}
+        assert len(rows) == 2 and active_nodes == expected_pair, (
+            f"Track {expected_tid}: expected 2 active replicas on {expected_pair}, got {rows}"
+        )
