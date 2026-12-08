@@ -3,9 +3,10 @@ End-to-End (DoD) and Chaos / Fault-Injection Tests on the Live Docker Compose Cl
 
 Verifies the full running system through Nginx + PostgreSQL + App (x2) + Storage (x3) + Worker (x2):
 1. Complete Definition of Done (DoD) user journey, boundary cases, and security checks (TR Scenarios 1-6).
-2. Storage node crash failover during Range streaming and automatic replica recovery by workers (TR Scenario 7).
-3. Worker crash during active replication lease, takeover by surviving worker with incremented fencing token,
-   and stale fencing token rejection by storage (TR Scenario 8).
+2. Concurrent cross-node message ordering (Alice on Node A, Bob on Node B, identical seq 1..4 in clients & DB).
+3. Storage node crash failover during Range streaming and automatic replica recovery by workers (TR Scenario 7).
+4. Worker crash mid-transfer during replication, takeover by surviving worker with incremented fencing token,
+   isolated active-lease fencing token verification, and byte-exact GET of restored replica (TR Scenario 8).
 
 Strict environment separation:
 - Automatically skips when the live Docker Compose stack is not running (safe for local unit runs & CI).
@@ -506,6 +507,209 @@ async def test_e2e_dod_full_user_journey_and_security():
         await conn.close()
 
 
+@pytest.mark.asyncio
+async def test_e2e_concurrent_cross_node_message_ordering():
+    """
+    Live cluster verification of identical message ordering under concurrent cross-node sends:
+    - Alice connects via Nginx to app node A; Bob connects to distinct app node B.
+    - Both start sending concurrently: Alice sends A1 -> waits for ACK -> sends A2;
+      Bob simultaneously sends B1 -> waits for ACK -> sends B2.
+    - Both clients (via live WS and history sync) and PostgreSQL must observe the exact same
+      4 (seq, text) pairs with seq = [1, 2, 3, 4], preserving A1 < A2 and B1 < B2 without
+      fixing which sender gets seq = 1.
+    """
+    nginx_url = _require_live_nginx()
+    db_url = _get_db_url()
+    if not db_url:
+        pytest.skip("TEST_DATABASE_URL / DATABASE_URL not set; skipping concurrent ordering E2E test")
+    if websockets is None:
+        pytest.skip("websockets is required for concurrent ordering E2E test")
+
+    conn = await _connect_pg(db_url)
+    suffix = uuid4().hex[:8]
+    alice_login = f"e2e_ord_alice_{suffix}"
+    bob_login = f"e2e_ord_bob_{suffix}"
+    password = f"OrderPass_{suffix}!"
+    created_user_ids: list[int] = []
+
+    try:
+        live_app_nodes = await conn.fetchval(
+            """
+            SELECT count(*) FROM node_registry
+            WHERE role = 'app' AND status = 'alive'
+              AND last_heartbeat >= now() - interval '30 seconds';
+            """
+        )
+        if (live_app_nodes or 0) < 2:
+            pytest.skip(f"Need at least 2 live app nodes for cross-node concurrent ordering, found {live_app_nodes}")
+
+        ws_url = _get_ws_url(nginx_url)
+        origin = _get_origin(nginx_url)
+
+        async with (
+            httpx.AsyncClient(base_url=nginx_url, timeout=10.0, trust_env=False) as alice_http,
+            httpx.AsyncClient(base_url=nginx_url, timeout=10.0, trust_env=False) as bob_http,
+        ):
+            alice_id, alice_cookie = await _register_and_login_cookie(alice_http, alice_login, password)
+            created_user_ids.append(alice_id)
+            bob_id, bob_cookie = await _register_and_login_cookie(bob_http, bob_login, password)
+            created_user_ids.append(bob_id)
+
+            lookup_resp = await alice_http.get("/api/users", params={"login": bob_login})
+            assert lookup_resp.status_code == 200, f"User lookup failed: {lookup_resp.text}"
+            conversation_id = lookup_resp.json()["conversation"]["conversation_id"]
+
+            alice_ws_headers = {"Origin": origin, "Cookie": f"session={alice_cookie}"}
+            bob_ws_headers = {"Origin": origin, "Cookie": f"session={bob_cookie}"}
+
+            async with _ws_connect(ws_url, alice_ws_headers) as alice_ws:
+                await _recv_until(alice_ws, lambda ev: ev.get("type") == "dialog_sync")
+                alice_node_id = await conn.fetchval(
+                    "SELECT node_id FROM sessions WHERE user_id = $1 ORDER BY last_seen DESC LIMIT 1;",
+                    alice_id,
+                )
+
+                bob_ws = None
+                bob_node_id = None
+                for attempt in range(16):
+                    candidate = await _ws_connect(ws_url, bob_ws_headers)
+                    await _recv_until(candidate, lambda ev: ev.get("type") == "dialog_sync")
+                    bob_node_id = await conn.fetchval(
+                        "SELECT node_id FROM sessions WHERE user_id = $1 ORDER BY last_seen DESC LIMIT 1;",
+                        bob_id,
+                    )
+                    if bob_node_id != alice_node_id or attempt == 15:
+                        bob_ws = candidate
+                        break
+                    await candidate.close()
+                    await asyncio.sleep(0.1)
+
+                assert bob_ws is not None
+                assert bob_node_id != alice_node_id, (
+                    f"Expected Alice and Bob on distinct app nodes (alice={alice_node_id}, bob={bob_node_id})"
+                )
+
+                try:
+                    a1_text, a2_text = f"A1-{suffix}", f"A2-{suffix}"
+                    b1_text, b2_text = f"B1-{suffix}", f"B2-{suffix}"
+                    start_barrier = asyncio.Barrier(2)
+
+                    async def run_sender(ws, texts: tuple[str, str]):
+                        acks: dict[str, int] = {}
+                        peer_messages: list[tuple[int, str]] = []
+
+                        async def wait_ack(msg_id: str) -> int:
+                            deadline = time.monotonic() + 10.0
+                            while True:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError(f"Timed out waiting for ACK of {msg_id}")
+                                ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=remaining))
+                                if ev.get("type") == "ack" and ev.get("client_msg_id") == msg_id:
+                                    return ev["seq"]
+                                if ev.get("type") == "message" and ev.get("conversation_id") == conversation_id:
+                                    peer_messages.append((ev["seq"], ev["payload"]["text"]))
+
+                        await start_barrier.wait()
+                        for text in texts:
+                            msg_id = str(uuid4())
+                            await ws.send(json.dumps({
+                                "type": "send_message",
+                                "client_msg_id": msg_id,
+                                "conversation_id": conversation_id,
+                                "kind": "text",
+                                "payload": {"text": text},
+                            }))
+                            acks[text] = await wait_ack(msg_id)
+                        return acks, peer_messages
+
+                    (alice_acks, alice_live_peer), (bob_acks, bob_live_peer) = await asyncio.gather(
+                        run_sender(alice_ws, (a1_text, a2_text)),
+                        run_sender(bob_ws, (b1_text, b2_text)),
+                    )
+
+                    # Drain any remaining peer push deliveries before syncing full history
+                    async def drain_peer(ws, collected: list[tuple[int, str]], expected_count: int):
+                        deadline = time.monotonic() + 10.0
+                        while len(collected) < expected_count:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=remaining))
+                            if ev.get("type") == "message" and ev.get("conversation_id") == conversation_id:
+                                collected.append((ev["seq"], ev["payload"]["text"]))
+
+                    await asyncio.gather(
+                        drain_peer(alice_ws, alice_live_peer, 2),
+                        drain_peer(bob_ws, bob_live_peer, 2),
+                    )
+
+                    # Request full history via sync from both clients on their respective app nodes
+                    await alice_ws.send(json.dumps({
+                        "type": "sync",
+                        "conversation_id": conversation_id,
+                        "since_seq": 0,
+                        "limit": 10,
+                    }))
+                    alice_history = await _recv_until(
+                        alice_ws,
+                        lambda ev: ev.get("type") == "history" and ev.get("conversation_id") == conversation_id,
+                    )
+
+                    await bob_ws.send(json.dumps({
+                        "type": "sync",
+                        "conversation_id": conversation_id,
+                        "since_seq": 0,
+                        "limit": 10,
+                    }))
+                    bob_history = await _recv_until(
+                        bob_ws,
+                        lambda ev: ev.get("type") == "history" and ev.get("conversation_id") == conversation_id,
+                    )
+
+                    alice_pairs = [(m["seq"], m["payload"]["text"]) for m in alice_history["messages"]]
+                    bob_pairs = [(m["seq"], m["payload"]["text"]) for m in bob_history["messages"]]
+                    db_rows = await conn.fetch(
+                        """
+                        SELECT seq, payload->>'text' AS text
+                        FROM messages
+                        WHERE conversation_id = $1
+                        ORDER BY seq ASC;
+                        """,
+                        conversation_id,
+                    )
+                    db_pairs = [(r["seq"], r["text"]) for r in db_rows]
+
+                    assert alice_pairs == bob_pairs == db_pairs, (
+                        f"Clients and DB must observe identical (seq, text) order: "
+                        f"alice={alice_pairs}, bob={bob_pairs}, db={db_pairs}"
+                    )
+                    assert [seq for seq, _ in db_pairs] == [1, 2, 3, 4], (
+                        f"Expected contiguous seq 1..4 without gaps, got {db_pairs}"
+                    )
+                    assert {text for _, text in db_pairs} == {a1_text, a2_text, b1_text, b2_text}
+
+                    # Also verify live WS push + own ACK view matches DB for both clients
+                    alice_live_view = sorted([(seq, txt) for txt, seq in alice_acks.items()] + alice_live_peer)
+                    bob_live_view = sorted([(seq, txt) for txt, seq in bob_acks.items()] + bob_live_peer)
+                    assert alice_live_view == db_pairs, f"Alice live view mismatch: {alice_live_view} != {db_pairs}"
+                    assert bob_live_view == db_pairs, f"Bob live view mismatch: {bob_live_view} != {db_pairs}"
+
+                    seq_by_text = {text: seq for seq, text in db_pairs}
+                    assert seq_by_text[a1_text] < seq_by_text[a2_text], (
+                        f"Expected A1 before A2, got {seq_by_text}"
+                    )
+                    assert seq_by_text[b1_text] < seq_by_text[b2_text], (
+                        f"Expected B1 before B2, got {seq_by_text}"
+                    )
+                finally:
+                    await bob_ws.close()
+    finally:
+        if created_user_ids:
+            await conn.execute("DELETE FROM users WHERE id = ANY($1::int[]);", created_user_ids)
+        await conn.close()
+
+
 # ============================================================================
 # 2. Chaos Test: Storage Node Failure, Stream Failover & Auto-Repair (TR Sc. 7)
 # ============================================================================
@@ -713,15 +917,19 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
 async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
     """
     Live chaos verification of TR Technical Scenario 8:
-    1. Seeds a temporary isolated track with 1 active replica on 'storage-1' and a running job
-       leased to worker #1 (fencing_token = 1, short 6s lease).
-    2. Stops worker #1 container ('docker stop <w1_cid>') so it cannot renew its lease.
-    3. Waits for lease expiration and verifies that surviving worker #2 claims the same job
-       with an incremented fencing_token (>= 2), copies the blob to a 2nd storage node,
-       registers the 2nd active replica, and completes the job.
-    4. Verifies that a stale PUT to the target storage node with the expired fencing_token = 1
-       is rejected with HTTP 409 Conflict.
-    5. Restarts worker #1 and cleans up the temporary track and blob files in finally.
+    1. Enqueues a genuine 'pending' replication job for a temporary track whose single active
+       replica is served by a throttled test source endpoint inside the storage network.
+    2. Waits until a real repair_worker claims the job and begins streaming the file, then stops
+       that exact worker container ('docker stop -t 1 <cid>') mid-transfer.
+    3. Waits for the lease to expire and for the surviving worker to claim the same job with an
+       incremented fencing_token and begin transferring the file.
+    4. While the job is STILL active ('running') under the new owner, sends two PUT requests with
+       identical valid audio bytes to the target storage node:
+       - the stale fencing_token MUST be rejected with HTTP 409 ('Replication lease expired');
+       - the active fencing_token MUST be accepted (201/204).
+    5. Releases the transfer, verifies the surviving worker completes the same job with the new
+       fencing_token, and verifies a full GET of the restored replica returns the exact original bytes.
+    6. Restarts the stopped worker and cleans up all temporary DB rows and blob files in finally.
     """
     _require_docker_compose()
     db_url = _get_db_url()
@@ -737,12 +945,36 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
 
     conn = await _connect_pg(db_url)
     tmp_track_id: UUID = uuid4()
+    src_node_id = f"storage-src-{tmp_track_id.hex[:8]}"
     stopped_worker_cid: str | None = None
     stopped_worker_id: str | None = None
+    source_server_proc: subprocess.Popen | None = None
+
+    # Deterministic 64 KiB non-repeating payload (large enough to trickle mid-transfer safely)
+    payload_size = 65536
+    payload_bytes = b"\xff\xfb\x90\x00" + bytes((i * 31 + 7) % 256 for i in range(payload_size - 4))
+    expected_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+
+    async def _read_server_signal(proc: subprocess.Popen, prefix: str, timeout: float) -> str:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stderr_out = ""
+                if proc.poll() is not None and proc.stderr is not None:
+                    stderr_out = proc.stderr.read()
+                raise TimeoutError(f"Timed out waiting for '{prefix}' from throttled source server ({stderr_out})")
+            line = await asyncio.wait_for(asyncio.to_thread(proc.stdout.readline), timeout=remaining)
+            if not line:
+                stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+                raise RuntimeError(f"Throttled source server exited unexpectedly: {stderr_out}")
+            stripped = line.strip()
+            if stripped.startswith(prefix):
+                return stripped
 
     try:
-        # Resolve the real worker_id ("worker-<hostname>") for all running worker containers
-        worker_ids: dict[str, str] = {}
+        # Resolve the real worker_id ("worker-<hostname>") for every running worker container
+        worker_id_to_cid: dict[str, str] = {}
         for cid in worker_cids:
             host_proc = subprocess.run(
                 ["docker", "exec", cid, "sh", "-c", "echo -n ${NODE_ID:-worker-$(hostname)}"],
@@ -753,32 +985,104 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
             assert host_proc.returncode == 0 and host_proc.stdout.strip(), (
                 f"Failed to determine worker_id for container {cid}: {host_proc.stderr}"
             )
-            worker_ids[cid] = host_proc.stdout.strip()
+            worker_id_to_cid[host_proc.stdout.strip()] = cid
 
-        w1_cid = worker_cids[0]
-        w1_id = worker_ids[w1_cid]
-        surviving_worker_ids = set(worker_ids.values()) - {w1_id}
-
-        # Upload a small temporary MP3 payload onto storage-1 via its internal HTTP API
-        payload_size = 4096
-        upload_script = "\n".join([
-            "import os, urllib.request",
-            f"data = b'\\xff\\xfb\\x90\\x00' * {payload_size // 4}",
-            f"req = urllib.request.Request('http://127.0.0.1:8000/blobs/{tmp_track_id}', "
-            "data=data, method='PUT', headers={'X-Internal-Secret': os.environ['INTERNAL_SECRET']})",
-            "resp = urllib.request.urlopen(req, timeout=5)",
-            "assert resp.status in (201, 204), f'Unexpected status {resp.status}'",
+        # Launch a temporary throttled HTTP source inside the 'storage' container so workers stream
+        # real bytes from it over theboys_net and we can observe exact transfer starts deterministically.
+        source_server_script = "\n".join([
+            "import hmac, os, sys, threading, time",
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
+            f"TRACK_PATH = '/blobs/{tmp_track_id}'",
+            f"PAYLOAD = b'\\xff\\xfb\\x90\\x00' + bytes((i * 31 + 7) % 256 for i in range({payload_size - 4}))",
+            "SECRET = os.environ.get('INTERNAL_SECRET', '')",
+            "lock = threading.Lock()",
+            "attempts = 0",
+            "release_second = threading.Event()",
+            "def _watch_stdin():",
+            "    for line in sys.stdin:",
+            "        cmd = line.strip()",
+            "        if cmd == 'RELEASE':",
+            "            release_second.set()",
+            "        elif cmd == 'QUIT':",
+            "            break",
+            "    os._exit(0)",
+            "threading.Thread(target=_watch_stdin, daemon=True).start()",
+            "watchdog = threading.Timer(120.0, lambda: os._exit(0))",
+            "watchdog.daemon = True",
+            "watchdog.start()",
+            "class Handler(BaseHTTPRequestHandler):",
+            "    protocol_version = 'HTTP/1.1'",
+            "    def log_message(self, format, *args):",
+            "        pass",
+            "    def do_GET(self):",
+            "        global attempts",
+            "        provided = self.headers.get('X-Internal-Secret', '')",
+            "        if not SECRET or not hmac.compare_digest(provided.encode(), SECRET.encode()):",
+            "            self.send_response(403)",
+            "            self.send_header('Content-Length', '0')",
+            "            self.send_header('Connection', 'close')",
+            "            self.end_headers()",
+            "            return",
+            "        if self.path != TRACK_PATH:",
+            "            self.send_response(404)",
+            "            self.send_header('Content-Length', '0')",
+            "            self.send_header('Connection', 'close')",
+            "            self.end_headers()",
+            "            return",
+            "        with lock:",
+            "            attempts += 1",
+            "            attempt_no = attempts",
+            "        self.send_response(200)",
+            "        self.send_header('Content-Type', 'audio/mpeg')",
+            "        self.send_header('Content-Length', str(len(PAYLOAD)))",
+            "        self.send_header('Connection', 'close')",
+            "        self.end_headers()",
+            "        try:",
+            "            pos = 4096",
+            "            self.wfile.write(PAYLOAD[:pos])",
+            "            self.wfile.flush()",
+            "            time.sleep(0.15)",
+            "            self.wfile.write(PAYLOAD[pos:pos + 256])",
+            "            self.wfile.flush()",
+            "            pos += 256",
+            "            print(f'TRANSFER_STARTED:{attempt_no}', flush=True)",
+            "            while pos < len(PAYLOAD):",
+            "                if attempt_no >= 2 and release_second.is_set():",
+            "                    self.wfile.write(PAYLOAD[pos:])",
+            "                    self.wfile.flush()",
+            "                    break",
+            "                end = min(pos + 256, len(PAYLOAD))",
+            "                self.wfile.write(PAYLOAD[pos:end])",
+            "                self.wfile.flush()",
+            "                pos = end",
+            "                time.sleep(0.25)",
+            "        except (BrokenPipeError, ConnectionResetError, OSError):",
+            "            pass",
+            "server = ThreadingHTTPServer(('0.0.0.0', 0), Handler)",
+            "print(f'READY:{server.server_address[1]}', flush=True)",
+            "server.serve_forever()",
         ])
-        upload_proc = subprocess.run(
-            ["docker", "compose", "exec", "-T", "storage", "python", "-c", upload_script],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert upload_proc.returncode == 0, f"Failed to upload temp blob to storage-1: {upload_proc.stderr}"
 
-        # Atomically register the temporary track, its single active replica, and a running job leased to w1
+        source_server_proc = subprocess.Popen(
+            ["docker", "compose", "exec", "-T", "storage", "python", "-u", "-c", source_server_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready_line = await _read_server_signal(source_server_proc, "READY:", timeout=15.0)
+        src_port = int(ready_line.split(":", 1)[1])
+
+        # Atomically register the temporary source node, track, single active replica, and a PENDING job
         async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO node_registry (node_id, role, endpoint_url, last_heartbeat, status)
+                VALUES ($1, 'storage', $2, now() + interval '5 minutes', 'alive');
+                """,
+                src_node_id,
+                f"http://storage:{src_port}",
+            )
             await conn.execute(
                 """
                 INSERT INTO tracks (id, title, artist, duration_s, size_bytes)
@@ -789,28 +1093,129 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
                 payload_size,
             )
             await conn.execute(
-                "INSERT INTO replicas (track_id, node_id, status) VALUES ($1, 'storage-1', 'active');",
+                "INSERT INTO replicas (track_id, node_id, status) VALUES ($1, $2, 'active');",
                 tmp_track_id,
+                src_node_id,
             )
             job_id = await conn.fetchval(
                 """
-                INSERT INTO jobs (task_type, track_id, status, worker_id, fencing_token, lease_until)
-                VALUES ('replicate', $1, 'running', $2, 1, now() + interval '8 seconds')
+                INSERT INTO jobs (task_type, track_id, status)
+                VALUES ('replicate', $1, 'pending')
                 RETURNING id;
                 """,
                 tmp_track_id,
-                w1_id,
             )
 
-        # Crash worker #1 abruptly (1s timeout < 8s lease) so it cannot renew or reclaim its own job
-        stopped_worker_cid = w1_cid
-        stopped_worker_id = w1_id
-        stop_w1 = subprocess.run(["docker", "stop", "-t", "1", w1_cid], capture_output=True, text=True, timeout=20)
-        assert stop_w1.returncode == 0, f"Failed to stop worker container {w1_cid}: {stop_w1.stderr}"
+        # 1. Wait until a real worker claims the pending job and starts transferring the file
+        await _read_server_signal(source_server_proc, "TRANSFER_STARTED:1", timeout=25.0)
 
-        # Wait for lease expiration (~8s) and takeover by surviving worker #2
+        first_row = await conn.fetchrow(
+            "SELECT id, status, worker_id, fencing_token FROM jobs WHERE id = $1;",
+            job_id,
+        )
+        assert first_row is not None and first_row["status"] == "running", (
+            f"Expected job {job_id} to be running during first file transfer, got {first_row}"
+        )
+        first_worker_id = first_row["worker_id"]
+        first_token = first_row["fencing_token"]
+        assert first_worker_id in worker_id_to_cid, (
+            f"Active job owner {first_worker_id} not found among running workers {list(worker_id_to_cid)}"
+        )
+        assert first_token >= 1, f"Expected initial fencing_token >= 1, got {first_token}"
+
+        first_worker_cid = worker_id_to_cid[first_worker_id]
+        surviving_worker_ids = set(worker_id_to_cid.keys()) - {first_worker_id}
+
+        # Stop the exact worker currently copying the file mid-transfer
+        stopped_worker_cid = first_worker_cid
+        stopped_worker_id = first_worker_id
+        stop_w1 = subprocess.run(
+            ["docker", "stop", "-t", "1", first_worker_cid],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert stop_w1.returncode == 0, f"Failed to stop worker container {first_worker_cid}: {stop_w1.stderr}"
+
+        # 2. Wait for lease expiry (~20s) and surviving worker takeover + start of second transfer
+        await _read_server_signal(source_server_proc, "TRANSFER_STARTED:2", timeout=45.0)
+
+        takeover_row = await conn.fetchrow(
+            """
+            SELECT id, status, worker_id, fencing_token, (lease_until > now()) AS lease_active
+            FROM jobs
+            WHERE id = $1;
+            """,
+            job_id,
+        )
+        assert takeover_row is not None and takeover_row["status"] == "running", (
+            f"Expected job {job_id} to be active ('running') after takeover, got {takeover_row}"
+        )
+        assert takeover_row["lease_active"] is True, "Takeover job lease must currently be active"
+        second_worker_id = takeover_row["worker_id"]
+        second_token = takeover_row["fencing_token"]
+        assert second_worker_id in surviving_worker_ids, (
+            f"Expected surviving worker in {surviving_worker_ids} to own job, got {second_worker_id}"
+        )
+        assert second_token > first_token, (
+            f"Fencing token must increment on takeover (old={first_token}, new={second_token})"
+        )
+
+        # Identify the real target storage node chosen by repair_worker for this track
+        target_node_id = max(
+            ("storage-1", "storage-2", "storage-3"),
+            key=lambda nid: hashlib.sha256(f"{tmp_track_id}:{nid}".encode()).digest(),
+        )
+        target_service = STORAGE_NODE_TO_SERVICE[target_node_id]
+
+        # 3. Isolated fencing-token verification WHILE the job is still active ('running'):
+        #    Send two PUTs with IDENTICAL valid audio bytes to the same target storage node:
+        #    - stale token (first_token) MUST be rejected with 409 ('Replication lease expired'),
+        #    - active token (second_token) MUST be accepted (201/204).
+        fencing_probe_script = "\n".join([
+            "import os, urllib.error, urllib.request",
+            f"PAYLOAD = b'\\xff\\xfb\\x90\\x00' + bytes((i * 31 + 7) % 256 for i in range({payload_size - 4}))",
+            f"url = 'http://127.0.0.1:8000/blobs/{tmp_track_id}'",
+            "secret = os.environ['INTERNAL_SECRET']",
+            # Probe A: stale fencing token with identical valid bytes -> must fail with 409 lease expired
+            "stale_req = urllib.request.Request(url, data=PAYLOAD, method='PUT', headers={"
+            "'X-Internal-Secret': secret, "
+            f"'X-Replication-Job': '{job_id}', "
+            f"'X-Fencing-Token': '{first_token}'"
+            "})",
+            "try:",
+            "    urllib.request.urlopen(stale_req, timeout=5)",
+            "    raise SystemExit('Expected HTTP 409 for stale fencing token, but request succeeded')",
+            "except urllib.error.HTTPError as e:",
+            "    body = e.read().decode('utf-8', 'ignore')",
+            "    assert e.code == 409, f'Expected 409 for stale token, got {e.code}: {body}'",
+            "    assert 'Replication lease expired' in body, f'Expected lease-expired 409, got: {body}'",
+            # Probe B: current active fencing token with identical valid bytes -> must succeed (201/204)
+            "active_req = urllib.request.Request(url, data=PAYLOAD, method='PUT', headers={"
+            "'X-Internal-Secret': secret, "
+            f"'X-Replication-Job': '{job_id}', "
+            f"'X-Fencing-Token': '{second_token}'"
+            "})",
+            "resp = urllib.request.urlopen(active_req, timeout=5)",
+            "assert resp.status in (201, 204), f'Expected 201/204 for active token, got {resp.status}'",
+        ])
+        fencing_proc = subprocess.run(
+            ["docker", "compose", "exec", "-T", target_service, "python", "-c", fencing_probe_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert fencing_proc.returncode == 0, (
+            f"Isolated fencing token check failed on {target_service}: {fencing_proc.stderr}"
+        )
+
+        # 4. Release the throttled transfer so surviving worker #2 completes the same job
+        assert source_server_proc.stdin is not None
+        source_server_proc.stdin.write("RELEASE\n")
+        source_server_proc.stdin.flush()
+
         completed_row = None
-        deadline = time.monotonic() + 40.0
+        deadline = time.monotonic() + 25.0
         while time.monotonic() < deadline:
             row = await conn.fetchrow(
                 "SELECT id, status, worker_id, fencing_token FROM jobs WHERE id = $1;",
@@ -819,57 +1224,66 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
             if row and row["status"] == "completed":
                 completed_row = row
                 break
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(0.5)
 
-        assert completed_row is not None, f"Surviving worker did not take over and complete job {job_id} within 40s"
-        assert completed_row["worker_id"] in surviving_worker_ids, (
-            f"Completed job must be owned by a surviving worker {surviving_worker_ids} "
-            f"(not crashed {w1_id}), got {completed_row['worker_id']}"
+        assert completed_row is not None, f"Surviving worker did not complete job {job_id} within 25s"
+        assert completed_row["worker_id"] == second_worker_id, (
+            f"Expected job {job_id} to be completed by {second_worker_id}, got {completed_row['worker_id']}"
         )
-        assert completed_row["fencing_token"] >= 2, (
-            f"Fencing token must increment on lease takeover, got {completed_row['fencing_token']}"
+        assert completed_row["fencing_token"] == second_token, (
+            f"Expected completed fencing_token {second_token}, got {completed_row['fencing_token']}"
         )
 
-        # Verify 2 active replicas now exist on distinct storage nodes
-        active_nodes = [
+        # Verify 2 active replicas exist (source + newly replicated target)
+        active_nodes = {
             r["node_id"]
             for r in await conn.fetch(
-                "SELECT node_id FROM replicas WHERE track_id = $1 AND status = 'active' ORDER BY node_id;",
+                "SELECT node_id FROM replicas WHERE track_id = $1 AND status = 'active';",
                 tmp_track_id,
             )
-        ]
-        assert len(active_nodes) == 2 and "storage-1" in active_nodes, (
-            f"Expected 2 active replicas including storage-1 after takeover, found: {active_nodes}"
+        }
+        assert active_nodes == {src_node_id, target_node_id}, (
+            f"Expected active replicas on {{{src_node_id}, {target_node_id}}}, got {active_nodes}"
         )
-        replicated_node = next(nid for nid in active_nodes if nid != "storage-1")
-        replicated_service = STORAGE_NODE_TO_SERVICE[replicated_node]
 
-        # Verify stale fencing token (1) is rejected with HTTP 409 Conflict by target storage
-        stale_put_script = "\n".join([
-            "import os, urllib.error, urllib.request",
+        # 5. Verify full GET of the newly created replica returns the exact original bytes
+        verify_get_script = "\n".join([
+            "import hashlib, os, urllib.request",
+            f"EXPECTED = b'\\xff\\xfb\\x90\\x00' + bytes((i * 31 + 7) % 256 for i in range({payload_size - 4}))",
             f"req = urllib.request.Request('http://127.0.0.1:8000/blobs/{tmp_track_id}', "
-            "data=b'stale-write', method='PUT', headers={"
-            "'X-Internal-Secret': os.environ['INTERNAL_SECRET'], "
-            f"'X-Replication-Job': '{job_id}', "
-            "'X-Fencing-Token': '1'"
-            "})",
-            "try:",
-            "    urllib.request.urlopen(req, timeout=5)",
-            "    raise SystemExit('Expected HTTP 409 for stale fencing token, but request succeeded')",
-            "except urllib.error.HTTPError as e:",
-            "    assert e.code == 409, f'Expected 409, got {e.code}'",
+            "headers={'X-Internal-Secret': os.environ['INTERNAL_SECRET']})",
+            "with urllib.request.urlopen(req, timeout=10) as resp:",
+            "    assert resp.status == 200, f'Expected HTTP 200, got {resp.status}'",
+            "    data = resp.read()",
+            "assert data == EXPECTED, f'GET bytes mismatch: got {len(data)} bytes vs {len(EXPECTED)}'",
+            f"assert hashlib.sha256(data).hexdigest() == '{expected_sha256}', 'SHA-256 mismatch'",
         ])
-        stale_proc = subprocess.run(
-            ["docker", "compose", "exec", "-T", replicated_service, "python", "-c", stale_put_script],
+        verify_get_proc = subprocess.run(
+            ["docker", "compose", "exec", "-T", target_service, "python", "-c", verify_get_script],
             capture_output=True,
             text=True,
             timeout=15,
         )
-        assert stale_proc.returncode == 0, (
-            f"Stale fencing token write was not rejected with 409 on {replicated_service}: {stale_proc.stderr}"
+        assert verify_get_proc.returncode == 0, (
+            f"Full GET verification on {target_service} failed: {verify_get_proc.stderr}"
         )
     finally:
-        # 1. Restore stopped worker container and wait for heartbeat
+        # 1. Stop temporary throttled source server process
+        if source_server_proc is not None:
+            try:
+                if source_server_proc.stdin:
+                    source_server_proc.stdin.close()
+            except Exception:
+                pass
+            if source_server_proc.poll() is None:
+                source_server_proc.terminate()
+                try:
+                    source_server_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    source_server_proc.kill()
+                    source_server_proc.wait(timeout=5)
+
+        # 2. Restore stopped worker container and wait for heartbeat
         if stopped_worker_cid:
             subprocess.run(["docker", "start", stopped_worker_cid], capture_output=True, text=True, timeout=20)
             if stopped_worker_id:
@@ -887,8 +1301,9 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
                         break
                     await asyncio.sleep(1.0)
 
-        # 2. Clean up temporary track (cascades to replicas & jobs) and temporary blob files on storage volumes
+        # 3. Clean up temporary track (cascades to replicas & jobs), source node, and blob files
         await conn.execute("DELETE FROM tracks WHERE id = $1;", tmp_track_id)
+        await conn.execute("DELETE FROM node_registry WHERE node_id = $1;", src_node_id)
         await conn.close()
 
         cleanup_script = (
