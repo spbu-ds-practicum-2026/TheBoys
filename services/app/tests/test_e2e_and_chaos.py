@@ -923,10 +923,11 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
        that exact worker container ('docker stop -t 1 <cid>') mid-transfer.
     3. Waits for the lease to expire and for the surviving worker to claim the same job with an
        incremented fencing_token and begin transferring the file.
-    4. While the job is STILL active ('running') under the new owner, sends two PUT requests with
-       identical valid audio bytes to the target storage node:
-       - the stale fencing_token MUST be rejected with HTTP 409 ('Replication lease expired');
-       - the active fencing_token MUST be accepted (201/204).
+    4. While the job is STILL active ('running') under the new owner, verifies that a PUT with the
+       stale fencing_token and valid audio bytes is rejected with HTTP 409 ('Replication lease expired')
+       and does NOT create the file on the target node (GET returns 404).
+       (The positive PUT with the active fencing_token is verified in a separate isolated test with
+       its own file and job so the target blob here can ONLY appear via surviving worker #2's write.)
     5. Releases the transfer, verifies the surviving worker completes the same job with the new
        fencing_token, and verifies a full GET of the restored replica returns the exact original bytes.
     6. Restarts the stopped worker and cleans up all temporary DB rows and blob files in finally.
@@ -1168,16 +1169,15 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
         )
         target_service = STORAGE_NODE_TO_SERVICE[target_node_id]
 
-        # 3. Isolated fencing-token verification WHILE the job is still active ('running'):
-        #    Send two PUTs with IDENTICAL valid audio bytes to the same target storage node:
-        #    - stale token (first_token) MUST be rejected with 409 ('Replication lease expired'),
-        #    - active token (second_token) MUST be accepted (201/204).
-        fencing_probe_script = "\n".join([
+        # 3. Stale fencing-token verification WHILE the job is still active ('running'):
+        #    Send ONLY the stale-token PUT with valid audio bytes to the target storage node.
+        #    It MUST be rejected with 409 ('Replication lease expired'), and GET MUST still return 404
+        #    so the file on target can ONLY appear when surviving worker #2 itself writes it.
+        stale_probe_script = "\n".join([
             "import os, urllib.error, urllib.request",
             f"PAYLOAD = b'\\xff\\xfb\\x90\\x00' + bytes((i * 31 + 7) % 256 for i in range({payload_size - 4}))",
             f"url = 'http://127.0.0.1:8000/blobs/{tmp_track_id}'",
             "secret = os.environ['INTERNAL_SECRET']",
-            # Probe A: stale fencing token with identical valid bytes -> must fail with 409 lease expired
             "stale_req = urllib.request.Request(url, data=PAYLOAD, method='PUT', headers={"
             "'X-Internal-Secret': secret, "
             f"'X-Replication-Job': '{job_id}', "
@@ -1190,23 +1190,21 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
             "    body = e.read().decode('utf-8', 'ignore')",
             "    assert e.code == 409, f'Expected 409 for stale token, got {e.code}: {body}'",
             "    assert 'Replication lease expired' in body, f'Expected lease-expired 409, got: {body}'",
-            # Probe B: current active fencing token with identical valid bytes -> must succeed (201/204)
-            "active_req = urllib.request.Request(url, data=PAYLOAD, method='PUT', headers={"
-            "'X-Internal-Secret': secret, "
-            f"'X-Replication-Job': '{job_id}', "
-            f"'X-Fencing-Token': '{second_token}'"
-            "})",
-            "resp = urllib.request.urlopen(active_req, timeout=5)",
-            "assert resp.status in (201, 204), f'Expected 201/204 for active token, got {resp.status}'",
+            "get_req = urllib.request.Request(url, headers={'X-Internal-Secret': secret})",
+            "try:",
+            "    urllib.request.urlopen(get_req, timeout=5)",
+            "    raise SystemExit('Target blob must not exist before surviving worker writes it')",
+            "except urllib.error.HTTPError as e:",
+            "    assert e.code == 404, f'Expected 404 before worker write, got {e.code}'",
         ])
         fencing_proc = subprocess.run(
-            ["docker", "compose", "exec", "-T", target_service, "python", "-c", fencing_probe_script],
+            ["docker", "compose", "exec", "-T", target_service, "python", "-c", stale_probe_script],
             capture_output=True,
             text=True,
             timeout=15,
         )
         assert fencing_proc.returncode == 0, (
-            f"Isolated fencing token check failed on {target_service}: {fencing_proc.stderr}"
+            f"Stale fencing token check failed on {target_service}: {fencing_proc.stderr}"
         )
 
         # 4. Release the throttled transfer so surviving worker #2 completes the same job
@@ -1319,3 +1317,240 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
                 text=True,
                 timeout=10,
             )
+
+
+@pytest.mark.asyncio
+async def test_storage_fencing_token_isolation_live():
+    """
+    Isolated live verification of storage fencing-token enforcement using its own dedicated track
+    and active replication job (kept completely separate from worker recovery in Scenario 8):
+    - Registers an isolated temporary track and an active 'running' replication job with
+      fencing_token = 2 (active lease).
+    - Sends two PUT requests with IDENTICAL valid audio bytes to the same target storage node:
+      1. Stale token (1) -> rejected with HTTP 409 ('Replication lease expired'), file not created (404).
+      2. Active token (2) -> accepted with HTTP 201 and full GET returns the exact bytes.
+    - Confirms stale token (1) is still rejected with 409 ('Replication lease expired') even after
+      the identical file is present, while active token (2) succeeds idempotently with 204.
+    """
+    _require_docker_compose()
+    db_url = _get_db_url()
+    if not db_url:
+        pytest.skip("TEST_DATABASE_URL / DATABASE_URL not set; skipping storage fencing isolation test")
+    if not _compose_ps_ids("storage"):
+        pytest.skip("Storage service 'storage' is not running; skipping storage fencing isolation test")
+
+    conn = await _connect_pg(db_url)
+    probe_track_id: UUID = uuid4()
+    probe_payload_size = 8192
+    probe_payload = b"\xff\xfb\x90\x00" + bytes((i * 17 + 13) % 256 for i in range(probe_payload_size - 4))
+    probe_sha256 = hashlib.sha256(probe_payload).hexdigest()
+
+    try:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO tracks (id, title, artist, duration_s, size_bytes)
+                VALUES ($1, $2, 'FencingProbe', 5, $3);
+                """,
+                probe_track_id,
+                f"Fencing Probe Track {probe_track_id.hex[:6]}",
+                probe_payload_size,
+            )
+            probe_job_id = await conn.fetchval(
+                """
+                INSERT INTO jobs (task_type, track_id, status, worker_id, fencing_token, lease_until)
+                VALUES ('replicate', $1, 'running', $2, 2, now() + interval '30 seconds')
+                RETURNING id;
+                """,
+                probe_track_id,
+                f"fencing-probe-{probe_track_id.hex[:8]}",
+            )
+
+        isolated_fencing_script = "\n".join([
+            "import hashlib, os, urllib.error, urllib.request",
+            f"PAYLOAD = b'\\xff\\xfb\\x90\\x00' + bytes((i * 17 + 13) % 256 for i in range({probe_payload_size - 4}))",
+            f"url = 'http://127.0.0.1:8000/blobs/{probe_track_id}'",
+            "secret = os.environ['INTERNAL_SECRET']",
+            # 1. Stale token (1) with valid bytes -> 409 Replication lease expired, file stays absent (404)
+            "stale_req = urllib.request.Request(url, data=PAYLOAD, method='PUT', headers={"
+            "'X-Internal-Secret': secret, "
+            f"'X-Replication-Job': '{probe_job_id}', "
+            "'X-Fencing-Token': '1'"
+            "})",
+            "try:",
+            "    urllib.request.urlopen(stale_req, timeout=5)",
+            "    raise SystemExit('Expected HTTP 409 for stale fencing token (1)')",
+            "except urllib.error.HTTPError as e:",
+            "    body = e.read().decode('utf-8', 'ignore')",
+            "    assert e.code == 409, f'Expected 409 for stale token, got {e.code}: {body}'",
+            "    assert 'Replication lease expired' in body, f'Expected lease-expired 409, got: {body}'",
+            "get_before = urllib.request.Request(url, headers={'X-Internal-Secret': secret})",
+            "try:",
+            "    urllib.request.urlopen(get_before, timeout=5)",
+            "    raise SystemExit('Rejected stale PUT must not create blob')",
+            "except urllib.error.HTTPError as e:",
+            "    assert e.code == 404, f'Expected 404 after rejected stale PUT, got {e.code}'",
+            # 2. Active token (2) with IDENTICAL valid bytes -> 201 Created, GET returns exact bytes
+            "active_req = urllib.request.Request(url, data=PAYLOAD, method='PUT', headers={"
+            "'X-Internal-Secret': secret, "
+            f"'X-Replication-Job': '{probe_job_id}', "
+            "'X-Fencing-Token': '2'"
+            "})",
+            "with urllib.request.urlopen(active_req, timeout=5) as resp:",
+            "    assert resp.status == 201, f'Expected 201 for active token PUT, got {resp.status}'",
+            "get_after = urllib.request.Request(url, headers={'X-Internal-Secret': secret})",
+            "with urllib.request.urlopen(get_after, timeout=5) as resp:",
+            "    assert resp.status == 200",
+            "    data = resp.read()",
+            "assert data == PAYLOAD, 'GET bytes mismatch after active token PUT'",
+            f"assert hashlib.sha256(data).hexdigest() == '{probe_sha256}', 'SHA-256 mismatch'",
+            # 3. Repeat with identical bytes when blob already exists: stale -> 409, active -> 204
+            "try:",
+            "    urllib.request.urlopen(stale_req, timeout=5)",
+            "    raise SystemExit('Expected HTTP 409 for stale token even when identical blob exists')",
+            "except urllib.error.HTTPError as e:",
+            "    body = e.read().decode('utf-8', 'ignore')",
+            "    assert e.code == 409 and 'Replication lease expired' in body, f'Unexpected 409: {e.code} {body}'",
+            "with urllib.request.urlopen(active_req, timeout=5) as resp:",
+            "    assert resp.status == 204, f'Expected idempotent 204 for active token, got {resp.status}'",
+        ])
+        proc = subprocess.run(
+            ["docker", "compose", "exec", "-T", "storage", "python", "-c", isolated_fencing_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Isolated fencing token test failed on storage: {proc.stderr}"
+    finally:
+        await conn.execute("DELETE FROM tracks WHERE id = $1;", probe_track_id)
+        await conn.close()
+        cleanup_script = (
+            "from pathlib import Path; "
+            "root = Path('/data'); "
+            f"(root / '{probe_track_id}').unlink(missing_ok=True); "
+            f"(root / '{probe_track_id}.sha256').unlink(missing_ok=True)"
+        )
+        subprocess.run(
+            ["docker", "compose", "exec", "-T", "storage", "python", "-c", cleanup_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+
+@pytest.mark.asyncio
+async def test_storage_fencing_token_isolation_live():
+    """
+    Isolated live verification of storage fencing-token enforcement using a dedicated
+    track and active replication job (separate from the worker-crash recovery test):
+    - Sends two PUT requests with IDENTICAL valid audio bytes to the same storage node while
+      the job is active ('running', fencing_token=2, lease_until > now()):
+      1. Stale token (1) MUST be rejected with HTTP 409 ('Replication lease expired') and leave
+         no file on disk (GET returns 404).
+      2. Active token (2) MUST be accepted with HTTP 201 and serve exact bytes on full GET (200).
+      3. Even after the file exists with identical bytes, stale token (1) is STILL rejected with
+         409 ('Replication lease expired'), while active token (2) returns 204 idempotently.
+    """
+    _require_docker_compose()
+    db_url = _get_db_url()
+    if not db_url:
+        pytest.skip("TEST_DATABASE_URL / DATABASE_URL not set; skipping storage fencing isolation test")
+    if not _compose_ps_ids("storage"):
+        pytest.skip("Storage service 'storage' is not running; skipping storage fencing isolation test")
+
+    conn = await _connect_pg(db_url)
+    probe_track_id: UUID = uuid4()
+    payload_size = 8192
+    payload_bytes = b"\xff\xfb\x90\x00" + bytes((i * 19 + 13) % 256 for i in range(payload_size - 4))
+    expected_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+
+    try:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO tracks (id, title, artist, duration_s, size_bytes)
+                VALUES ($1, $2, 'FencingTest', 10, $3);
+                """,
+                probe_track_id,
+                f"Fencing Probe {probe_track_id.hex[:6]}",
+                payload_size,
+            )
+            probe_job_id = await conn.fetchval(
+                """
+                INSERT INTO jobs (task_type, track_id, status, worker_id, fencing_token, lease_until)
+                VALUES ('replicate', $1, 'running', $2, 2, now() + interval '30 seconds')
+                RETURNING id;
+                """,
+                probe_track_id,
+                f"fencing-probe-{probe_track_id.hex[:8]}",
+            )
+
+        isolation_probe_script = "\n".join([
+            "import hashlib, os, urllib.error, urllib.request",
+            f"PAYLOAD = b'\\xff\\xfb\\x90\\x00' + bytes((i * 19 + 13) % 256 for i in range({payload_size - 4}))",
+            f"url = 'http://127.0.0.1:8000/blobs/{probe_track_id}'",
+            "secret = os.environ['INTERNAL_SECRET']",
+            "def put_with_token(token):",
+            "    req = urllib.request.Request(url, data=PAYLOAD, method='PUT', headers={"
+            "'X-Internal-Secret': secret, "
+            f"'X-Replication-Job': '{probe_job_id}', "
+            "'X-Fencing-Token': str(token)"
+            "})",
+            "    return urllib.request.urlopen(req, timeout=5)",
+            # 1. Stale token (1) before file exists -> 409 Replication lease expired, file stays absent (404)
+            "try:",
+            "    put_with_token(1)",
+            "    raise SystemExit('Expected HTTP 409 for stale token (1), but PUT succeeded')",
+            "except urllib.error.HTTPError as e:",
+            "    body = e.read().decode('utf-8', 'ignore')",
+            "    assert e.code == 409, f'Expected 409 for stale token (1), got {e.code}: {body}'",
+            "    assert 'Replication lease expired' in body, f'Expected lease-expired 409, got: {body}'",
+            "try:",
+            "    urllib.request.urlopen(urllib.request.Request(url, headers={'X-Internal-Secret': secret}), timeout=5)",
+            "    raise SystemExit('Expected 404 after rejected stale PUT')",
+            "except urllib.error.HTTPError as e:",
+            "    assert e.code == 404, f'Expected 404 after rejected stale PUT, got {e.code}'",
+            # 2. Active token (2) with identical valid bytes -> 201 Created, full GET matches bytes & SHA-256
+            "with put_with_token(2) as resp:",
+            "    assert resp.status == 201, f'Expected 201 for active token (2), got {resp.status}'",
+            "with urllib.request.urlopen(urllib.request.Request(url, headers={'X-Internal-Secret': secret}), timeout=5) as g:",
+            "    assert g.status == 200",
+            "    data = g.read()",
+            "assert data == PAYLOAD, f'GET bytes mismatch: {len(data)} vs {len(PAYLOAD)}'",
+            f"assert hashlib.sha256(data).hexdigest() == '{expected_sha256}', 'SHA-256 mismatch'",
+            # 3. With identical file already present, stale token (1) is STILL rejected while active token (2) -> 204
+            "try:",
+            "    put_with_token(1)",
+            "    raise SystemExit('Expected HTTP 409 for stale token (1) on existing blob, but PUT succeeded')",
+            "except urllib.error.HTTPError as e:",
+            "    body = e.read().decode('utf-8', 'ignore')",
+            "    assert e.code == 409, f'Expected 409 for stale token (1), got {e.code}: {body}'",
+            "    assert 'Replication lease expired' in body, f'Expected lease-expired 409, got: {body}'",
+            "with put_with_token(2) as resp2:",
+            "    assert resp2.status == 204, f'Expected 204 idempotent PUT for active token (2), got {resp2.status}'",
+        ])
+
+        probe_proc = subprocess.run(
+            ["docker", "compose", "exec", "-T", "storage", "python", "-c", isolation_probe_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert probe_proc.returncode == 0, (
+            f"Isolated fencing token test failed on storage: {probe_proc.stderr}"
+        )
+    finally:
+        await conn.execute("DELETE FROM tracks WHERE id = $1;", probe_track_id)
+        await conn.close()
+        cleanup_script = (
+            "from pathlib import Path; "
+            f"root = Path('/data'); "
+            f"(root / '{probe_track_id}').unlink(missing_ok=True); "
+            f"(root / '{probe_track_id}.sha256').unlink(missing_ok=True)"
+        )
+        subprocess.run(
+            ["docker", "compose", "exec", "-T", "storage", "python", "-c", cleanup_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
