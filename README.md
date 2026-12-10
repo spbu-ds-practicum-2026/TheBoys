@@ -101,14 +101,26 @@ node --test services/app/tests/js/*.test.mjs
 
 # 3. Тесты приложения, хранилища и межузлового восстановления на ОТДЕЛЬНОЙ PostgreSQL
 #    (не запускайте их поверх БД живого Compose-кластера; для тестов штатного JS-клиента нужен Node.js 22+):
-export DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys_test"
-export TEST_DATABASE_URL="$DATABASE_URL"
-python -m infra.postgres.migrate apply
+PG_TEST_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys_test"
+
+# 3a. Применение миграций к отдельной тестовой БД (DATABASE_URL передаётся только миграциям):
+DATABASE_URL="$PG_TEST_URL" python -m infra.postgres.migrate apply
+
+# 3b. Общий набор тестов приложения, хранилища и двухпроцессных A/B сценариев
+#     (передаётся ТОЛЬКО TEST_DATABASE_URL — без экспорта DATABASE_URL, чтобы in-memory тесты не переключались на БД):
+TEST_DATABASE_URL="$PG_TEST_URL" \
 pytest services/app/tests/test_app_integration.py \
        services/app/tests/test_music_storage.py \
        services/app/tests/test_cross_node_concurrency.py \
        services/app/tests/test_cross_node_client_recovery.py \
        services/app/tests/test_failover_and_reconnection.py -v
+
+# 3c. Отдельный прогон live PostgreSQL тестов конкурентности и failover, требующих DATABASE_URL:
+DATABASE_URL="$PG_TEST_URL" \
+TEST_DATABASE_URL="$PG_TEST_URL" \
+pytest services/app/tests/test_cross_node_concurrency.py \
+       services/app/tests/test_failover_and_reconnection.py \
+       -k "live_postgres" -v
 
 # 4. Инфраструктурные, E2E-, chaos-тесты и динамическое масштабирование на ЧИСТОМ стенде Compose:
 docker compose down -v
