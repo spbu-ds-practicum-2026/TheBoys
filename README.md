@@ -90,23 +90,38 @@ docker compose up -d
 
 ## Тестирование
 
+Чтобы фиктивные записи интеграционных тестов приложения (например, временные узлы и треки) не влияли на проверки работающего кластера, прогоны разделены так же, как в CI ([infra/ci-workflow-sample.yml](infra/ci-workflow-sample.yml)):
+
 ```bash
-# 1. Запуск статических, модульных и контрактных тестов (Python):
+# 1. Статические, модульные и контрактные тесты Python (без БД и Docker):
 pytest services/app/tests/ -v
 
-# 2. Запуск клиентских JS-тестов (Node.js):
+# 2. Клиентские JS-тесты (Node.js 22+):
 node --test services/app/tests/js/*.test.mjs
 
-# 3. Запуск полного набора live-тестов (PostgreSQL, Nginx, хранилище, E2E и chaos):
-# Требуются запущенные сервисы: docker compose up -d
+# 3. Тесты приложения, хранилища и межузлового восстановления на ОТДЕЛЬНОЙ PostgreSQL
+#    (не запускайте их поверх БД живого Compose-кластера; для тестов штатного JS-клиента нужен Node.js 22+):
+export DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys_test"
+export TEST_DATABASE_URL="$DATABASE_URL"
+python -m infra.postgres.migrate apply
+pytest services/app/tests/test_app_integration.py \
+       services/app/tests/test_music_storage.py \
+       services/app/tests/test_cross_node_concurrency.py \
+       services/app/tests/test_cross_node_client_recovery.py \
+       services/app/tests/test_failover_and_reconnection.py -v
+
+# 4. Инфраструктурные, E2E-, chaos-тесты и динамическое масштабирование на ЧИСТОМ стенде Compose:
+docker compose down -v
+docker compose up -d --build
+docker compose wait seed
+
 TEST_DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys" \
 TEST_NGINX_URL="http://127.0.0.1:80" \
 NGINX_URL="http://127.0.0.1:80" \
-pytest services/app/tests/ -v
+pytest services/app/tests/test_infra.py services/app/tests/test_e2e_and_chaos.py -v
 
-# 4. Запуск live PostgreSQL тестов конкурентности и failover (требуют DATABASE_URL):
-DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys" \
-pytest services/app/tests/test_cross_node_concurrency.py services/app/tests/test_failover_and_reconnection.py -k "live_postgres" -v
+NGINX_URL="http://127.0.0.1:80" \
+pytest services/app/tests/test_failover_and_reconnection.py -k "nginx_dynamic_scaling" -v
 ```
 
 ---
