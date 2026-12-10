@@ -265,17 +265,24 @@ async def test_retry_after_checksum_failure_survives_restart(storage_db, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_hash_placement_selects_explicit_distinct_pairs_for_fixed_tracks(storage_db, monkeypatch):
+async def test_hash_placement_selects_explicit_distinct_pairs_for_fixed_tracks(storage_db, monkeypatch, tmp_path):
     """
     Verify deterministic hash-based placement across 3 live storage nodes using two fixed
     track IDs with explicitly hardcoded (independent of placement_score) distinct holder pairs:
     - Track 1 -> {"storage", "storage-2"} (excluding "storage-3")
     - Track 2 -> {"storage-3", "storage"} (excluding "storage-2")
-    Checks both HTTP PUT file write targets and active rows in the replicas table.
+    Routes PUT/GET through the real storage.app service with isolated per-node directories,
+    verifies PUT recipients and active rows in replicas, then reads back the full files from
+    each expected node via GET /blobs/{track_id} and compares byte-for-byte with the originals.
     """
     pool, dsn, settings = storage_db
     monkeypatch.setenv("DATABASE_URL", dsn)
     monkeypatch.setenv("INTERNAL_SECRET", "test-secret")
+    monkeypatch.setattr(storage.app.state, "pool", pool, raising=False)
+
+    all_nodes = ("storage", "storage-2", "storage-3")
+    for node in all_nodes:
+        (tmp_path / node).mkdir()
 
     # Precomputed fixed audio payloads and their SHA-256[:16] UUIDs + expected holder pairs
     # across live nodes ("storage", "storage-2", "storage-3") — explicitly fixed without
@@ -294,27 +301,32 @@ async def test_hash_placement_selects_explicit_distinct_pairs_for_fixed_tracks(s
     ]
     assert fixtures[0][2] != fixtures[1][2]
 
-    written_by_track: dict[UUID, dict[str, bytes]] = {}
+    put_targets_by_track: dict[UUID, set[str]] = {}
 
     async def connect(connect_dsn):
         return await asyncpg.connect(connect_dsn, server_settings=settings)
 
-    async def handle(request):
+    async def route_to_storage_app(request):
         node = request.url.host
+        assert node in all_nodes, f"Unexpected storage node host: {node}"
         prefix = "/blobs/"
         assert request.url.path.startswith(prefix), f"Unexpected storage path: {request.url.path}"
         tid = UUID(request.url.path[len(prefix):])
         if request.method == "PUT":
-            written_by_track.setdefault(tid, {})[node] = await request.aread()
-            return httpx.Response(201)
-        assert request.method == "GET"
-        assert request.headers["Range"] == "bytes=1000-1999"
-        return httpx.Response(206, content=written_by_track[tid][node][1000:2000])
+            put_targets_by_track.setdefault(tid, set()).add(node)
+        monkeypatch.setattr(storage, "root", tmp_path / node)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=storage.app)) as node_client:
+            return await node_client.request(
+                request.method,
+                str(request.url),
+                headers=request.headers,
+                content=await request.aread(),
+            )
 
     monkeypatch.setattr(seed_demo, "asyncpg", SimpleNamespace(connect=connect))
     monkeypatch.setattr(seed_demo, "httpx", SimpleNamespace(
         AsyncClient=lambda **kwargs: httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), **kwargs,
+            transport=httpx.MockTransport(route_to_storage_app), **kwargs,
         ),
     ))
 
@@ -330,21 +342,40 @@ async def test_hash_placement_selects_explicit_distinct_pairs_for_fixed_tracks(s
         exists = await pool.fetchval("SELECT true FROM tracks WHERE id = $1", expected_tid)
         assert exists is True, f"Expected fixed track ID {expected_tid} to be inserted into tracks"
 
-    for expected_tid, payload, expected_pair in fixtures:
-        # 1. Verify exact HTTP PUT file write recipients (and payload integrity)
-        track_writes = written_by_track.get(expected_tid, {})
-        assert set(track_writes.keys()) == expected_pair, (
-            f"Track {expected_tid}: expected PUT writes on {expected_pair}, got {set(track_writes.keys())}"
-        )
-        for node, data in track_writes.items():
-            assert data == payload, f"Track {expected_tid}: payload mismatch on {node}"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(route_to_storage_app),
+        headers={"X-Internal-Secret": "test-secret"},
+    ) as reader:
+        for expected_tid, payload, expected_pair in fixtures:
+            # 1. Verify exact HTTP PUT file write recipients
+            written_nodes = put_targets_by_track.get(expected_tid, set())
+            assert written_nodes == expected_pair, (
+                f"Track {expected_tid}: expected PUT writes on {expected_pair}, got {written_nodes}"
+            )
 
-        # 2. Verify exact 2 active replica rows in PostgreSQL
-        rows = await pool.fetch(
-            "SELECT node_id, status FROM replicas WHERE track_id = $1",
-            expected_tid,
-        )
-        active_nodes = {row["node_id"] for row in rows if row["status"] == "active"}
-        assert len(rows) == 2 and active_nodes == expected_pair, (
-            f"Track {expected_tid}: expected 2 active replicas on {expected_pair}, got {rows}"
-        )
+            # 2. Verify exact 2 active replica rows in PostgreSQL
+            rows = await pool.fetch(
+                "SELECT node_id, status FROM replicas WHERE track_id = $1",
+                expected_tid,
+            )
+            active_nodes = {row["node_id"] for row in rows if row["status"] == "active"}
+            assert len(rows) == 2 and active_nodes == expected_pair, (
+                f"Track {expected_tid}: expected 2 active replicas on {expected_pair}, got {rows}"
+            )
+
+            # 3. Read back full blobs from each expected holder node and verify byte-exact equality
+            for node in sorted(expected_pair):
+                resp = await reader.get(f"http://{node}/blobs/{expected_tid}")
+                assert resp.status_code == 200, (
+                    f"Track {expected_tid}: expected HTTP 200 reading from {node}, got {resp.status_code}"
+                )
+                assert resp.content == payload, (
+                    f"Track {expected_tid}: byte mismatch when reading back from {node}"
+                )
+
+            # 4. Confirm excluded 3rd node does not hold the file (404)
+            for excluded_node in sorted(set(all_nodes) - expected_pair):
+                missing_resp = await reader.get(f"http://{excluded_node}/blobs/{expected_tid}")
+                assert missing_resp.status_code == 404, (
+                    f"Track {expected_tid}: excluded node {excluded_node} unexpectedly returned {missing_resp.status_code}"
+                )

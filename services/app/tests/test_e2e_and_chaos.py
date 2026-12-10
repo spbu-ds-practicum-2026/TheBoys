@@ -711,8 +711,273 @@ async def test_e2e_concurrent_cross_node_message_ordering():
 
 
 # ============================================================================
-# 2. Chaos Test: Storage Node Failure, Stream Failover & Auto-Repair (TR Sc. 7)
+# 2. Chaos Tests: Mid-Stream Failover & Storage Node Auto-Repair (TR Sc. 3, 7)
 # ============================================================================
+
+@pytest.mark.asyncio
+async def test_chaos_mid_stream_storage_failover_live():
+    """
+    Live chaos verification of mid-response storage failure and Range failover (docs/testplan.md ТС 3, 7):
+    1. Creates a temporary 256 KiB track stored on two live storage nodes:
+       - X: throttled test storage endpoint inside the cluster network (listed first in replicas so App picks X first);
+       - Y: real 'storage-2' container holding the full original blob.
+    2. Opens a streaming GET /api/tracks/{id}/stream through Nginx -> App -> X and receives part of
+       the still-open HTTP response.
+    3. Abruptly stops X WHILE the HTTP response is still open and incomplete.
+    4. While X is dead, requests Range: bytes=<first_unreceived_byte>- through Nginx, confirms Y ('storage-2')
+       served the 206 continuation, and verifies prefix + continuation == original MP3 byte-for-byte.
+    """
+    nginx_url = _require_live_nginx()
+    _require_docker_compose()
+    db_url = _get_db_url()
+    if not db_url:
+        pytest.skip("TEST_DATABASE_URL / DATABASE_URL not set; skipping mid-stream failover test")
+    for svc in ("storage", "storage-2"):
+        if not _compose_ps_ids(svc):
+            pytest.skip(f"Compose service '{svc}' is not running; skipping mid-stream failover test")
+
+    conn = await _connect_pg(db_url)
+    suffix = uuid4().hex[:8]
+    stream_track_id: UUID = uuid4()
+    x_node_id = f"storage-x-{suffix}"
+    y_node_id = "storage-2"
+    y_service = STORAGE_NODE_TO_SERVICE[y_node_id]
+    test_login = f"chaos_midstream_{suffix}"
+    test_password = f"MidStream_{suffix}!"
+    user_id: int | None = None
+    x_proc: subprocess.Popen | None = None
+
+    # 256 KiB non-repeating payload; X flushes 128 KiB (> Nginx proxy_buffers) then blocks mid-response
+    payload_size = 262144
+    first_chunk_size = 131072
+    payload_bytes = b"\xff\xfb\x90\x00" + bytes((i * 29 + 11) % 256 for i in range(payload_size - 4))
+    expected_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+
+    async def _read_x_signal(proc: subprocess.Popen, prefix: str, timeout: float) -> str:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stderr_out = proc.stderr.read() if (proc.poll() is not None and proc.stderr is not None) else ""
+                raise TimeoutError(f"Timed out waiting for '{prefix}' from mid-stream X server ({stderr_out})")
+            line = await asyncio.wait_for(asyncio.to_thread(proc.stdout.readline), timeout=remaining)
+            if not line:
+                stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+                raise RuntimeError(f"Mid-stream X server exited unexpectedly: {stderr_out}")
+            stripped = line.strip()
+            if stripped.startswith(prefix):
+                return stripped
+
+    try:
+        # 1. Upload full original payload to real surviving storage node Y ('storage-2')
+        upload_y_script = "\n".join([
+            "import os, urllib.request",
+            f"PAYLOAD = b'\\xff\\xfb\\x90\\x00' + bytes((i * 29 + 11) % 256 for i in range({payload_size - 4}))",
+            f"req = urllib.request.Request('http://127.0.0.1:8000/blobs/{stream_track_id}', "
+            "data=PAYLOAD, method='PUT', headers={'X-Internal-Secret': os.environ['INTERNAL_SECRET']})",
+            "with urllib.request.urlopen(req, timeout=10) as resp:",
+            "    assert resp.status in (201, 204), f'Unexpected upload status {resp.status}'",
+        ])
+        upload_proc = subprocess.run(
+            ["docker", "compose", "exec", "-T", y_service, "python", "-c", upload_y_script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert upload_proc.returncode == 0, f"Failed to upload track to {y_service}: {upload_proc.stderr}"
+
+        # 2. Launch storage node X inside 'storage' container: flushes first 128 KiB and holds connection open
+        #    until ABORT arrives on stdin, then exits immediately mid-response (os._exit(1)).
+        x_server_script = "\n".join([
+            "import hmac, os, sys, threading, time",
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
+            f"TRACK_PATH = '/blobs/{stream_track_id}'",
+            f"PAYLOAD = b'\\xff\\xfb\\x90\\x00' + bytes((i * 29 + 11) % 256 for i in range({payload_size - 4}))",
+            "SECRET = os.environ.get('INTERNAL_SECRET', '')",
+            "def _watch_stdin():",
+            "    for line in sys.stdin:",
+            "        if line.strip() in ('ABORT', 'QUIT'):",
+            "            os._exit(1)",
+            "    os._exit(0)",
+            "threading.Thread(target=_watch_stdin, daemon=True).start()",
+            "watchdog = threading.Timer(60.0, lambda: os._exit(0))",
+            "watchdog.daemon = True",
+            "watchdog.start()",
+            "class Handler(BaseHTTPRequestHandler):",
+            "    protocol_version = 'HTTP/1.1'",
+            "    def log_message(self, format, *args):",
+            "        pass",
+            "    def do_GET(self):",
+            "        provided = self.headers.get('X-Internal-Secret', '')",
+            "        if not SECRET or not hmac.compare_digest(provided.encode(), SECRET.encode()):",
+            "            self.send_response(403)",
+            "            self.send_header('Content-Length', '0')",
+            "            self.end_headers()",
+            "            return",
+            "        if self.path != TRACK_PATH:",
+            "            self.send_response(404)",
+            "            self.send_header('Content-Length', '0')",
+            "            self.end_headers()",
+            "            return",
+            "        self.send_response(200)",
+            "        self.send_header('Content-Type', 'audio/mpeg')",
+            "        self.send_header('Accept-Ranges', 'bytes')",
+            "        self.send_header('Content-Length', str(len(PAYLOAD)))",
+            "        self.send_header('Connection', 'close')",
+            "        self.end_headers()",
+            "        try:",
+            f"            self.wfile.write(PAYLOAD[:{first_chunk_size}])",
+            "            self.wfile.flush()",
+            "            print('X_PARTIAL_SENT', flush=True)",
+            "            # Keep HTTP response open mid-transfer until test triggers ABORT",
+            "            while True:",
+            "                time.sleep(0.5)",
+            "        except (BrokenPipeError, ConnectionResetError, OSError):",
+            "            pass",
+            "server = ThreadingHTTPServer(('0.0.0.0', 0), Handler)",
+            "print(f'READY:{server.server_address[1]}', flush=True)",
+            "server.serve_forever()",
+        ])
+        x_proc = subprocess.Popen(
+            ["docker", "compose", "exec", "-T", "storage", "python", "-u", "-c", x_server_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready_line = await _read_x_signal(x_proc, "READY:", timeout=15.0)
+        x_port = int(ready_line.split(":", 1)[1])
+
+        # Register X (first replica -> smaller replicas.id -> chosen first by App) and Y ('storage-2')
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO node_registry (node_id, role, endpoint_url, last_heartbeat, status)
+                VALUES ($1, 'storage', $2, now() + interval '5 minutes', 'alive');
+                """,
+                x_node_id,
+                f"http://storage:{x_port}",
+            )
+            await conn.execute(
+                """
+                INSERT INTO tracks (id, title, artist, duration_s, size_bytes)
+                VALUES ($1, $2, 'MidStreamChaos', 15, $3);
+                """,
+                stream_track_id,
+                f"MidStream Track {suffix}",
+                payload_size,
+            )
+            await conn.execute(
+                "INSERT INTO replicas (track_id, node_id, status) VALUES ($1, $2, 'active');",
+                stream_track_id,
+                x_node_id,
+            )
+            await conn.execute(
+                "INSERT INTO replicas (track_id, node_id, status) VALUES ($1, $2, 'active');",
+                stream_track_id,
+                y_node_id,
+            )
+
+        async with httpx.AsyncClient(base_url=nginx_url, timeout=15.0, trust_env=False) as client:
+            user_id, _ = await _register_and_login_cookie(client, test_login, test_password)
+
+            # 3. Start streaming GET through Nginx -> App -> X and stop X WHILE response is still open
+            received_prefix = bytearray()
+            x_stopped_mid_stream = False
+            stream_aborted = False
+
+            try:
+                async with client.stream("GET", f"/api/tracks/{stream_track_id}/stream") as stream_resp:
+                    assert stream_resp.status_code == 200
+                    assert int(stream_resp.headers.get("content-length", "0")) == payload_size
+
+                    async for chunk in stream_resp.aiter_bytes():
+                        received_prefix.extend(chunk)
+                        if not x_stopped_mid_stream and len(received_prefix) >= 32768:
+                            # Confirm X is actively serving this open stream, then crash X mid-response
+                            await _read_x_signal(x_proc, "X_PARTIAL_SENT", timeout=10.0)
+                            x_stopped_mid_stream = True
+                            assert x_proc.stdin is not None
+                            x_proc.stdin.write("ABORT\n")
+                            x_proc.stdin.flush()
+                            x_proc.stdin.close()
+                            await asyncio.to_thread(x_proc.wait, 10)
+            except (httpx.HTTPError, httpx.StreamError):
+                stream_aborted = True
+
+            assert x_stopped_mid_stream, "Did not receive partial chunk from open response before stopping X"
+            assert x_proc.poll() is not None, "Storage node X must be stopped before requesting Range continuation"
+            assert 0 < len(received_prefix) < payload_size, (
+                f"Expected incomplete partial transfer after mid-stream crash of X, got {len(received_prefix)}/{payload_size}"
+            )
+            assert stream_aborted or len(received_prefix) < payload_size
+            prefix_bytes = bytes(received_prefix)
+            assert prefix_bytes == payload_bytes[:len(prefix_bytes)], "Partial prefix bytes from X mismatch original"
+
+            # 4. While X is dead, request Range continuation starting from the exact first unreceived byte
+            first_missing = len(prefix_bytes)
+            range_resp = await client.get(
+                f"/api/tracks/{stream_track_id}/stream",
+                headers={"Range": f"bytes={first_missing}-"},
+            )
+            assert range_resp.status_code == 206, (
+                f"Expected 206 Range failover from Y after X crashed mid-stream, got {range_resp.status_code}"
+            )
+            assert range_resp.headers.get("content-range") == (
+                f"bytes {first_missing}-{payload_size - 1}/{payload_size}"
+            )
+
+            # Confirm the Range continuation actually came from surviving node Y ('storage-2')
+            y_logs = subprocess.run(
+                ["docker", "compose", "logs", "--tail=80", y_service],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert y_logs.returncode == 0
+            assert any(
+                f"GET /blobs/{stream_track_id}" in line and "206" in line
+                for line in y_logs.stdout.splitlines()
+            ), f"Expected {y_service} logs to contain a 206 GET /blobs/{stream_track_id} line; logs:\n{y_logs.stdout[-1000:]}"
+
+            # Confirm prefix + Y continuation matches the original MP3 byte-for-byte
+            assembled = prefix_bytes + range_resp.content
+            assert assembled == payload_bytes, (
+                f"Reassembled mid-stream failover bytes mismatch: {len(assembled)} vs {len(payload_bytes)}"
+            )
+            assert hashlib.sha256(assembled).hexdigest() == expected_sha256
+    finally:
+        if x_proc is not None:
+            try:
+                if x_proc.stdin and not x_proc.stdin.closed:
+                    x_proc.stdin.close()
+            except Exception:
+                pass
+            if x_proc.poll() is None:
+                x_proc.terminate()
+                try:
+                    x_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    x_proc.kill()
+                    x_proc.wait(timeout=5)
+        if user_id is not None:
+            await conn.execute("DELETE FROM users WHERE id = $1;", user_id)
+        await conn.execute("DELETE FROM tracks WHERE id = $1;", stream_track_id)
+        await conn.execute("DELETE FROM node_registry WHERE node_id = $1;", x_node_id)
+        await conn.close()
+        cleanup_y = (
+            "from pathlib import Path; "
+            "root = Path('/data'); "
+            f"(root / '{stream_track_id}').unlink(missing_ok=True); "
+            f"(root / '{stream_track_id}.sha256').unlink(missing_ok=True)"
+        )
+        subprocess.run(
+            ["docker", "compose", "exec", "-T", y_service, "python", "-c", cleanup_y],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
 
 @pytest.mark.asyncio
 async def test_chaos_storage_node_failure_failover_and_auto_repair():
@@ -860,24 +1125,36 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
             )
             assert completed_jobs >= 1, "Expected at least one completed 'replicate' job in PostgreSQL"
 
-            # Verify full blob integrity on the newly replicated target node (SHA-256) and via Nginx
+            # While victim X is STILL stopped, read full blobs directly from BOTH Y (surviving) and Z (restored)
+            # via their internal HTTP API and compare both byte-for-byte against the original audio.
+            surviving_service = STORAGE_NODE_TO_SERVICE.get(surviving_node_id)
             target_service = STORAGE_NODE_TO_SERVICE.get(expected_target)
-            if target_service:
-                verify_hash_script = "\n".join([
-                    "import hashlib",
-                    "from pathlib import Path",
-                    f"data = (Path('/data') / '{track_id}').read_bytes()",
-                    f"assert hashlib.sha256(data).hexdigest() == '{expected_sha256}', 'Restored replica checksum mismatch'",
-                ])
-                verify_proc = subprocess.run(
-                    ["docker", "compose", "exec", "-T", target_service, "python", "-c", verify_hash_script],
+            assert surviving_service and target_service, (
+                f"Expected compose service mapping for Y={surviving_node_id} and Z={expected_target}"
+            )
+            direct_get_script = "\n".join([
+                "import os, sys, urllib.request",
+                f"req = urllib.request.Request('http://127.0.0.1:8000/blobs/{track_id}', "
+                "headers={'X-Internal-Secret': os.environ['INTERNAL_SECRET']})",
+                "with urllib.request.urlopen(req, timeout=15) as resp:",
+                "    assert resp.status == 200, f'Expected HTTP 200, got {resp.status}'",
+                "    sys.stdout.buffer.write(resp.read())",
+            ])
+            for label, svc in (("Y (surviving)", surviving_service), ("Z (restored)", target_service)):
+                get_proc = subprocess.run(
+                    ["docker", "compose", "exec", "-T", svc, "python", "-c", direct_get_script],
                     capture_output=True,
-                    text=True,
-                    timeout=15,
+                    timeout=20,
                 )
-                assert verify_proc.returncode == 0, (
-                    f"Restored replica on {target_service} failed SHA-256 verification: {verify_proc.stderr}"
+                assert get_proc.returncode == 0, (
+                    f"Direct GET from {label} ({svc}) failed while X is stopped: "
+                    f"{get_proc.stderr.decode('utf-8', 'ignore')}"
                 )
+                assert get_proc.stdout == full_audio, (
+                    f"Direct blob from {label} ({svc}) does not match original audio byte-for-byte "
+                    f"({len(get_proc.stdout)} vs {len(full_audio)} bytes)"
+                )
+                assert hashlib.sha256(get_proc.stdout).hexdigest() == expected_sha256
 
             after_repair = await client.get(f"/api/tracks/{track_id}/stream")
             assert after_repair.status_code == 200
@@ -1205,6 +1482,75 @@ async def test_chaos_worker_failure_lease_takeover_and_fencing_live():
         )
         assert fencing_proc.returncode == 0, (
             f"Stale fencing token check failed on {target_service}: {fencing_proc.stderr}"
+        )
+
+        # 3b. While surviving worker #2's lease is STILL active, verify the other two stale-owner refusals
+        #     through the real stock repair_worker.repair code paths:
+        #     - lease renewal with stale first_token fails and cancels the stale copy task;
+        #     - replica registration / job completion with stale first_token fails and leaves catalog unchanged.
+        from services.storage import repair_worker
+
+        clean_dsn = re.sub(r"^postgresql\+[a-zA-Z0-9_]+://", "postgresql://", db_url)
+        stale_job = {"id": job_id, "track_id": tmp_track_id, "fencing_token": first_token}
+        orig_copy_track = repair_worker.copy_track
+
+        async with asyncpg.create_pool(clean_dsn, min_size=1, max_size=2) as worker_pool:
+            try:
+                # Refusal #2 (stock lease-renewal loop in repair_worker.repair):
+                # Block copy_track indefinitely; after 5s repair() attempts UPDATE jobs SET lease_until ...
+                # with stale first_token, gets None, cancels copy_track, and returns without renewing.
+                stale_copy_cancelled = False
+
+                async def blocking_copy_track(client, track, source, target, job):
+                    nonlocal stale_copy_cancelled
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        stale_copy_cancelled = True
+                        raise
+
+                repair_worker.copy_track = blocking_copy_track
+                await asyncio.wait_for(repair_worker.repair(worker_pool, None, stale_job), timeout=12.0)
+                assert stale_copy_cancelled is True, (
+                    "Expected stock repair_worker.repair() to fail stale lease renewal and cancel copying"
+                )
+
+                # Refusal #3 (stock completion & replica-registration transaction in repair_worker.repair):
+                # Let copy_track finish immediately so repair() enters its real DB completion transaction
+                # with stale first_token; it must NOT complete the job or alter the replicas catalog.
+                stale_reg_copy_called = False
+
+                async def noop_copy_track(client, track, source, target, job):
+                    nonlocal stale_reg_copy_called
+                    stale_reg_copy_called = True
+
+                repair_worker.copy_track = noop_copy_track
+                await repair_worker.repair(worker_pool, None, stale_job)
+                assert stale_reg_copy_called is True
+            finally:
+                repair_worker.copy_track = orig_copy_track
+
+        # Confirm BEFORE new owner finishes that job ownership & replicas catalog are completely unchanged
+        still_active_row = await conn.fetchrow(
+            "SELECT status, worker_id, fencing_token FROM jobs WHERE id = $1;",
+            job_id,
+        )
+        assert still_active_row is not None
+        assert still_active_row["status"] == "running", (
+            f"Stale worker must not complete job owned by {second_worker_id}, got {still_active_row}"
+        )
+        assert still_active_row["worker_id"] == second_worker_id
+        assert still_active_row["fencing_token"] == second_token
+
+        replicas_before_finish = {
+            r["node_id"]
+            for r in await conn.fetch(
+                "SELECT node_id FROM replicas WHERE track_id = $1 AND status = 'active';",
+                tmp_track_id,
+            )
+        }
+        assert replicas_before_finish == {src_node_id}, (
+            f"Catalog must remain unchanged ({ {src_node_id} }) before new owner completes, got {replicas_before_finish}"
         )
 
         # 4. Release the throttled transfer so surviving worker #2 completes the same job
