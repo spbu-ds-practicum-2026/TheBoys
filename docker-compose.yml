@@ -39,6 +39,11 @@ services:
       SESSION_COOKIE_MAX_AGE_SECONDS: ${SESSION_COOKIE_MAX_AGE_SECONDS:-86400}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-theboys_user}:${POSTGRES_PASSWORD:-theboys_secret_pass}@postgres:5432/${POSTGRES_DB:-theboys}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost,http://127.0.0.1,http://localhost:80,http://127.0.0.1:80,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8000}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
     depends_on:
       postgres:
         condition: service_healthy
@@ -94,9 +99,16 @@ services:
     command: ["python", "-m", "services.storage.seed_demo"]
     restart: on-failure
     environment:
-      <<: *storage_environment
+      INTERNAL_SECRET: ${INTERNAL_SECRET:-cluster-super-secret-key-32bytes}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-theboys_user}:${POSTGRES_PASSWORD:-theboys_secret_pass}@postgres:5432/${POSTGRES_DB:-theboys}
     depends_on:
       postgres:
+        condition: service_healthy
+      storage:
+        condition: service_healthy
+      storage-2:
+        condition: service_healthy
+      storage-3:
         condition: service_healthy
     networks:
       - theboys_net
@@ -125,8 +137,14 @@ services:
       - "${NGINX_PORT:-80}:80"
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/nginx-health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
     depends_on:
-      - app
+      app:
+        condition: service_healthy
     networks:
       - theboys_net
 
