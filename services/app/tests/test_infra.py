@@ -54,9 +54,12 @@ def test_nginx_config_rules():
     assert "proxy_set_header Upgrade $http_upgrade;" in content
     assert "proxy_set_header Connection $connection_upgrade;" in content
 
-    # 4. Dynamic upstream resolution via variable
-    assert "set $app_upstream" in content
-    assert "proxy_pass http://$app_upstream;" in content
+    assert "server app:8000 resolve" in content
+    assert "zone app_pool" in content
+    assert "proxy_next_upstream error timeout;" in content
+    assert "location = /ws" in content
+    assert "proxy_read_timeout 2s;" in content
+    assert "non_idempotent" not in content
 
 
 def test_postgres_schema_entities_and_constraints():

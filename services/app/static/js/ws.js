@@ -28,9 +28,11 @@ export class Connection {
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     const socket = new WebSocket(`${scheme}://${location.host}/ws`);
     this.socket = socket;
+    this.pongTimer = setTimeout(() => this.lost(), 3500);
 
     socket.onopen = () => {
       if (this.socket !== socket) return;
+      this.clearPongTimer();
       this.setState('open');
       this.pingTimer = setInterval(() => this.ping(), PING_INTERVAL_MS);
       this.handlers.onOpen();
