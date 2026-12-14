@@ -1,9 +1,11 @@
 """Internal HTTP service for immutable MP3 replicas."""
 import asyncio
+import errno
 import hashlib
 import logging
 import os
 import secrets
+import sys
 import tempfile
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -138,6 +140,30 @@ def read_blob(track_id: UUID):
     return FileResponse(path, media_type="audio/mpeg")
 
 
+def _publish_blob(staging: Path, target: Path) -> None:
+    """Atomically publish a complete file without replacing an existing replica."""
+    if os.name == "nt":
+        # Windows rename already fails when the destination exists.
+        staging.rename(target)
+        return
+    if sys.platform == "linux":
+        import ctypes
+
+        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+        if rename is not None:
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                               ctypes.c_char_p, ctypes.c_uint]
+            at_fdcwd, rename_noreplace = -100, 1
+            if rename(at_fdcwd, os.fsencode(staging), at_fdcwd,
+                      os.fsencode(target), rename_noreplace) == 0:
+                return
+            code = ctypes.get_errno()
+            if code not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                raise OSError(code, os.strerror(code), target)
+    # Filesystems without no-replace rename: caller unlinks staging in finally.
+    os.link(staging, target)
+
+
 @app.put("/blobs/{track_id}", dependencies=[Depends(authorize)])
 async def write_blob(
     track_id: UUID,
@@ -169,7 +195,7 @@ async def write_blob(
             if current is None:
                 raise HTTPException(409, "Replication lease expired")
         try:
-            os.link(staging, target)
+            _publish_blob(staging, target)
             status = 201
         except FileExistsError:
             with target.open("rb") as existing:
