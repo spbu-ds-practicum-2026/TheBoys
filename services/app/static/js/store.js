@@ -205,11 +205,6 @@ export class Store {
     conv.reportedRead = Math.max(conv.reportedRead, seq);
   }
 
-  // После переподключения прочитанные позиции повторяются.
-  resetReadPositions() {
-    for (const conv of this.convs.values()) conv.reportedRead = 0;
-  }
-
   queueSend(conversationId, kind, wirePayload, payload, clientMsgId) {
     const conv = this.convs.get(conversationId);
     if (!conv) return null;

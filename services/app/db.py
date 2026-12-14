@@ -418,43 +418,6 @@ class Database:
             except Exception as e:
                 logger.debug("Failed to clear replica failure in PostgreSQL: %s", e)
 
-    def mark_replica_failure_sync(
-        self,
-        track_id: UUID | str | None = None,
-        node_id: str | None = None,
-        endpoint_url: str | None = None,
-    ) -> None:
-        tid = UUID(str(track_id)) if track_id else None
-        now_ts = time.time()
-        if endpoint_url:
-            ep_clean = endpoint_url.rstrip("/")
-            self.memory.replica_failures[ep_clean] = now_ts
-            InMemoryStore._shared_replica_failures[ep_clean] = now_ts
-        if node_id:
-            self.memory.replica_failures[node_id] = now_ts
-            InMemoryStore._shared_replica_failures[node_id] = now_ts
-        if tid and node_id:
-            self.memory.replica_failures[f"{tid}:{node_id}"] = now_ts
-            InMemoryStore._shared_replica_failures[f"{tid}:{node_id}"] = now_ts
-
-    def clear_replica_failure_sync(
-        self,
-        track_id: UUID | str | None = None,
-        node_id: str | None = None,
-        endpoint_url: str | None = None,
-    ) -> None:
-        tid = UUID(str(track_id)) if track_id else None
-        if endpoint_url:
-            ep_clean = endpoint_url.rstrip("/")
-            self.memory.replica_failures.pop(ep_clean, None)
-            InMemoryStore._shared_replica_failures.pop(ep_clean, None)
-        if node_id:
-            self.memory.replica_failures.pop(node_id, None)
-            InMemoryStore._shared_replica_failures.pop(node_id, None)
-        if tid and node_id:
-            self.memory.replica_failures.pop(f"{tid}:{node_id}", None)
-            InMemoryStore._shared_replica_failures.pop(f"{tid}:{node_id}", None)
-
     def get_replica_penalty(
         self,
         endpoint_url: str | None = None,
