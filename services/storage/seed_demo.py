@@ -11,8 +11,8 @@ import httpx
 from services.storage.placement import placement_score
 
 
-async def main():
-    audio = Path(__file__).with_name("demo.mp3").read_bytes()
+async def seed_track(filename, title, artist, duration):
+    audio = Path(__file__).with_name(filename).read_bytes()
     track = UUID(bytes=hashlib.sha256(audio).digest()[:16])
     headers = {"X-Internal-Secret": os.environ["INTERNAL_SECRET"]}
 
@@ -21,8 +21,8 @@ async def main():
         async with conn.transaction():
             inserted = await conn.fetchval(
                 """INSERT INTO tracks (id, title, artist, duration_s, size_bytes)
-                   VALUES ($1, 'Boysic Demo', 'Boysic', 24, $2)
-                   ON CONFLICT (id) DO NOTHING RETURNING id""", track, len(audio),
+                   VALUES ($1, $3, $4, $5, $2)
+                   ON CONFLICT (id) DO NOTHING RETURNING id""", track, len(audio), title, artist, duration,
             )
             active_ids = set()
             known_ids = set()
@@ -34,7 +34,7 @@ async def main():
                 known_ids = {row["node_id"] for row in replicas}
                 active_ids = {row["node_id"] for row in replicas if row["status"] == "active"}
                 if len(active_ids) >= 2:
-                    print(f"Boysic Demo: {track} already in catalog")
+                    print(f"{title}: {track} already in catalog")
                     return
 
             live_nodes = await conn.fetch("""
@@ -43,7 +43,7 @@ async def main():
                   AND last_heartbeat >= now() - interval '15 seconds'
             """)
             if active_ids.difference(node["node_id"] for node in live_nodes):
-                print(f"Boysic Demo: {track} is awaiting replica recovery")
+                print(f"{title}: {track} is awaiting replica recovery")
                 return
             nodes = sorted(live_nodes, key=lambda node: (
                 node["node_id"] in active_ids,
@@ -69,7 +69,12 @@ async def main():
     finally:
         await conn.close()
     node_ids = ", ".join(node["node_id"] for node in nodes)
-    print(f"Boysic Demo: {track} on {node_ids}, Range verified, catalog ready")
+    print(f"{title}: {track} on {node_ids}, Range verified, catalog ready")
+
+
+async def main():
+    await seed_track("demo.mp3", "Boysic Demo", "Boysic", 24)
+    await seed_track("mayak.mp3", "Маяк", "Север", 8)
 
 
 if __name__ == "__main__":

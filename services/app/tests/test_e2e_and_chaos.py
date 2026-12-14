@@ -247,19 +247,19 @@ async def test_e2e_dod_full_user_journey_and_security():
             catalog_resp = await alice_http.get("/api/tracks")
             assert catalog_resp.status_code == 200
             tracks = catalog_resp.json()
-            assert len(tracks) >= 1, "Catalog must return at least one seeded track"
-            target_track = tracks[0]
+            assert len(tracks) >= 2
+            target_track = next(t for t in tracks if t["title"] == "Boysic Demo")
             track_id = target_track["id"]
 
-            title_query = target_track["title"][:4].lower()
+            title_query = "dEmO"
             found_by_title = await alice_http.get("/api/tracks", params={"q": title_query})
             assert found_by_title.status_code == 200
             assert any(t["id"] == track_id for t in found_by_title.json())
 
-            artist_query = target_track["artist"][:4].lower()
+            artist_query = "\u0441\u0415\u0432"
             found_by_artist = await alice_http.get("/api/tracks", params={"q": artist_query})
             assert found_by_artist.status_code == 200
-            assert any(t["id"] == track_id for t in found_by_artist.json())
+            assert any(t["title"] == "\u041c\u0430\u044f\u043a" and t["artist"] == "\u0421\u0435\u0432\u0435\u0440" and t["id"] != track_id for t in found_by_artist.json())
 
             empty_resp = await alice_http.get("/api/tracks", params={"q": f"no_such_track_{suffix}"})
             assert empty_resp.status_code == 200
