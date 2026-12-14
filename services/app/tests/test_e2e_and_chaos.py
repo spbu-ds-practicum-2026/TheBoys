@@ -149,6 +149,46 @@ async def _register_and_login_cookie(client: "httpx.AsyncClient", login: str, pa
 # ============================================================================
 
 @pytest.mark.asyncio
+async def test_chaos_paused_app_ten_ws_handshakes():
+    url = _require_live_nginx()
+    _require_docker_compose()
+    apps = _compose_ps_ids("app")
+    db_url = _get_db_url()
+    if len(apps) < 2 or not db_url:
+        pytest.skip("Requires two app containers and a test database")
+    conn = await _connect_pg(db_url)
+    users = []
+    try:
+        async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+            for _ in range(10):
+                uid, cookie = await _register_and_login_cookie(
+                    client, f"ws_{uuid4().hex[:10]}", "ChaosPass_123!"
+                )
+                users.append((uid, cookie))
+                client.cookies.clear()
+
+        async def handshake(cookie):
+            headers = {"Origin": _get_origin(url), "Cookie": f"session={cookie}"}
+            async with _ws_connect(_get_ws_url(url), headers) as ws:
+                pong = await ws.ping()
+                await pong
+
+        subprocess.run(["docker", "pause", apps[0]], check=True, timeout=15)
+        try:
+            await asyncio.sleep(16)
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                for _, cookie in users:
+                    group.create_task(handshake(cookie))
+        finally:
+            subprocess.run(["docker", "unpause", apps[0]], check=True, timeout=15)
+    finally:
+        try:
+            await conn.execute("DELETE FROM users WHERE id = ANY($1::int[])", [u for u, _ in users])
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_e2e_dod_full_user_journey_and_security():
     """
     Full live cluster acceptance test through Nginx covering TR DoD & Test Plan:
@@ -1030,7 +1070,7 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
             """
             SELECT node_id FROM replicas
             WHERE track_id = $1 AND status = 'active'
-            ORDER BY node_id;
+            ORDER BY id;
             """,
             track_id,
         )
@@ -1064,6 +1104,18 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
             assert head_resp.status_code == 206
             head_bytes = head_resp.content
             assert head_bytes == full_audio[:1000]
+
+            # A paused container accepts TCP but never returns headers.
+            subprocess.run(["docker", "compose", "pause", victim_service], check=True, timeout=15)
+            try:
+                paused = await client.get(
+                    f"/api/tracks/{track_id}/stream", headers={"Range": "bytes=0-999"}
+                )
+                catalog = await client.get("/api/tracks")
+                assert (paused.status_code, catalog.status_code) == (206, 200)
+                assert paused.content == head_bytes
+            finally:
+                subprocess.run(["docker", "compose", "unpause", victim_service], check=True, timeout=15)
 
             # Inject failure: stop one storage container holding a replica
             stop_proc = subprocess.run(

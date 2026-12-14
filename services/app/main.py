@@ -403,10 +403,10 @@ async def stream_track(track_id: str, request: Request, range: str | None = Head
     for rep in replicas:
         endpoint = rep["endpoint_url"].rstrip("/")
         blob_url = f"{endpoint}/blobs/{tid}"
-        client = httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=30.0, write=5.0, pool=5.0))
+        client = httpx.AsyncClient(timeout=httpx.Timeout(1.5, read=4.0))
         try:
             req = client.build_request("GET", blob_url, headers={**headers, "X-Internal-Secret": INTERNAL_SECRET})
-            resp = await client.send(req, stream=True)
+            resp = await asyncio.wait_for(client.send(req, stream=True), timeout=1.5)
             if resp.status_code in (200, 206, 416):
                 await db.clear_replica_failure(tid, node_id=rep.get("node_id"), endpoint_url=endpoint)
                 out_headers = {
