@@ -242,7 +242,7 @@ export class Store {
   // Что показывать в окне диалога: сообщения окна по seq, затем ожидающие.
   timeline(conv) {
     const sent = conv.messages.map((m) => ({ ...m, state: 'ok', own: m.senderId === this.selfId }));
-    const waiting = conv.pending.map((p) => ({
+    const waiting = conv.pending.filter(p => !p.seq || p.seq > this.windowEnd(conv)).map((p) => ({
       seq: p.seq, senderId: this.selfId, clientMsgId: p.clientMsgId, kind: p.kind,
       payload: p.payload, createdAt: p.createdAt, state: p.status, own: true,
     }));
