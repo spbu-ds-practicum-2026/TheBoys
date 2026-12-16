@@ -148,6 +148,29 @@ async def _register_and_login_cookie(client: "httpx.AsyncClient", login: str, pa
 # 1. End-to-End DoD User Journey, Boundary Cases & Security (TR Scenarios 1-6)
 # ============================================================================
 
+async def _wait_for_app_balance(url: str, timeout: float = 30.0):
+    """Probe the shared WS/API upstream through nginx after unpause."""
+    seen = set()
+    try:
+        async with asyncio.timeout(timeout), httpx.AsyncClient(
+            base_url=url, trust_env=False, timeout=3.0
+        ) as client:
+            while len(seen) < 2:
+                try:
+                    response = await client.get("/health")
+                    response.raise_for_status()
+                    health = response.json()
+                    if health.get("status") == "ok" and health.get("db_connected") and health.get("node_id"):
+                        seen.add(health["node_id"])
+                except httpx.HTTPError:
+                    # During fail_timeout nginx may still have no available peer.
+                    pass
+                if len(seen) < 2:
+                    await asyncio.sleep(0.25)
+    except TimeoutError:
+        pytest.fail(f"Expected two healthy app nodes via nginx within {timeout}s, saw {seen}")
+
+
 @pytest.mark.asyncio
 async def test_chaos_paused_app_ten_ws_handshakes():
     url = _require_live_nginx()
@@ -172,6 +195,7 @@ async def test_chaos_paused_app_ten_ws_handshakes():
             async with _ws_connect(_get_ws_url(url), headers) as ws:
                 pong = await ws.ping()
                 await pong
+                await _recv_until(ws, lambda ev: ev.get("type") == "dialog_sync")
 
         subprocess.run(["docker", "pause", apps[0]], check=True, timeout=15)
         try:
@@ -181,6 +205,7 @@ async def test_chaos_paused_app_ten_ws_handshakes():
                     group.create_task(handshake(cookie))
         finally:
             subprocess.run(["docker", "unpause", apps[0]], check=True, timeout=15)
+            await _wait_for_app_balance(url)
     finally:
         try:
             await conn.execute("DELETE FROM users WHERE id = ANY($1::int[])", [u for u, _ in users])
