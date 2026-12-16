@@ -309,7 +309,16 @@ def _set_auth_cookie(response: Response, user_id: int):
 
 
 @app.post("/api/register", status_code=status.HTTP_201_CREATED)
-async def register(body: Credentials, response: Response):
+async def register(
+    body: Credentials,
+    response: Response,
+    started: Annotated[float | None, Header(alias="X-Proxy-Started")] = None,
+):
+    # nginx buffers the body and reuses the original timestamp for its single retry.
+    # A resumed process must not create an account from an abandoned request.
+    deadline = started + 5.0 if started is not None else None
+    if deadline is not None and time.time() >= deadline:
+        return JSONResponse({"code": "REGISTRATION_TIMEOUT", "message": "Проверьте вход с теми же данными."}, status_code=503)
     login = body.login.strip()
     if not login or len(login) > 64 or not body.password:
         return JSONResponse({"code": "INVALID_INPUT", "message": "Логин должен быть непустым и не длиннее 64 символов."}, status_code=422)
@@ -320,6 +329,8 @@ async def register(body: Credentials, response: Response):
 
     hashed = hash_password(body.password)
     try:
+        if deadline is not None and time.time() >= deadline:
+            return JSONResponse({"code": "REGISTRATION_TIMEOUT", "message": "Проверьте вход с теми же данными."}, status_code=503)
         user = await db.create_user(login, hashed)
     except (UserAlreadyExistsError, asyncpg.UniqueViolationError):
         return JSONResponse({"code": "LOGIN_TAKEN", "message": "Логин уже занят."}, status_code=409)

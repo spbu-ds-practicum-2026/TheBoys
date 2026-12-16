@@ -59,7 +59,11 @@ def test_nginx_config_rules():
     assert "proxy_next_upstream error timeout;" in content
     assert "location = /ws" in content
     assert "proxy_read_timeout 2s;" in content
-    assert "non_idempotent" not in content
+    registration = re.search(r"location\s+=\s+/api/register\s*\{([^{}]*)\}", content)
+    assert registration
+    assert "proxy_next_upstream error timeout non_idempotent;" in registration.group(1)
+    assert "proxy_next_upstream_tries 2;" in registration.group(1)
+    assert "non_idempotent" not in content.replace(registration.group(0), "")
 
 
 def test_postgres_schema_entities_and_constraints():

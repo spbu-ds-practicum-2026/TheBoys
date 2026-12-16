@@ -172,6 +172,48 @@ async def _wait_for_app_balance(url: str, timeout: float = 30.0):
 
 
 @pytest.mark.asyncio
+async def test_register_with_paused_app():
+    url = _require_live_nginx()
+    _require_docker_compose()
+    apps = _compose_ps_ids("app")
+    db_url = _get_db_url()
+    if len(apps) < 2 or not db_url:
+        pytest.skip("Requires two app containers and a test database")
+    conn = await _connect_pg(db_url)
+    logins = [f"reg_{uuid4().hex[:12]}" for _ in range(6)]
+    password = "ChaosPass_123!"
+
+    async def accounts():
+        rows = await conn.fetch("SELECT login, id FROM users WHERE login = ANY($1::text[])", logins)
+        return {row["login"]: row["id"] for row in rows}
+
+    async def create(login):
+        async with httpx.AsyncClient(base_url=url, trust_env=False, timeout=10) as client:
+            return await client.post("/api/register", json={"login": login, "password": password})
+
+    try:
+        await _wait_for_app_balance(url)
+        subprocess.run(["docker", "pause", apps[0]], check=True, timeout=15)
+        try:
+            await asyncio.sleep(20)
+            replies = await asyncio.gather(*(create(login) for login in logins))
+            assert [r.status_code for r in replies] == [201] * len(logins)
+            assert all(r.cookies.get("session") for r in replies)
+            expected = {login: r.json()["user"]["id"] for login, r in zip(logins, replies)}
+            assert await accounts() == expected
+        finally:
+            subprocess.run(["docker", "unpause", apps[0]], check=True, timeout=15)
+            await _wait_for_app_balance(url)
+        assert await accounts() == expected
+        assert (await create(logins[0])).status_code == 409
+    finally:
+        try:
+            await conn.execute("DELETE FROM users WHERE login = ANY($1::text[])", logins)
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio
 async def test_chaos_paused_app_ten_ws_handshakes():
     url = _require_live_nginx()
     _require_docker_compose()
