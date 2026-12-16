@@ -179,10 +179,10 @@ export class Session {
     if (!conv || conv.id !== this.currentId) return;
     const position = this.store.readPosition(conv);
     if (position === null) return;
-    if (this.connection.send({ type: 'read', conversation_id: conv.id, up_to_seq: position })) {
-      this.pendingReads.set(conv.id, position);
-      this.store.markReadSent(conv, position);
-    }
+    const up_to_seq = Math.max(position, this.pendingReads.get(conv.id) ?? 0);
+    this.pendingReads.set(conv.id, up_to_seq);
+    this.store.markReadSent(conv, up_to_seq);
+    this.connection.send({ type: 'read', conversation_id: conv.id, up_to_seq });
   }
 
   // Найти собеседника по логину: узел сразу открывает диалог — существующий или новый (ТР, сценарий 4, п. 1).

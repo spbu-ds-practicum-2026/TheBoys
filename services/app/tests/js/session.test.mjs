@@ -115,3 +115,34 @@ test('initial sync retries once and reconnect keeps the last viewed position', (
   session.handleOpen();
   assert.deepEqual(sent.filter(e => e.type === 'read').map(e => e.up_to_seq), [2, 2]);
 });
+
+for (const unseen of [0, 1]) {
+  test(`offline read survives leaving the dialog, unseen messages: ${unseen}`, () => {
+    const { session, sent } = makeSession(1);
+    session.reloadConversations = () => {};
+    session.openConversation(CONV);
+    session.handleEvent(history(1, 1, false));
+    session.closeConversation();
+    session.handleEvent(msg(2));
+    const conv = session.store.get(CONV);
+    assert.equal(conv.unread, 1);
+
+    const online = session.connection;
+    session.connection = { state: 'closed', send: () => false };
+    session.openConversation(CONV);
+    session.closeConversation();
+    session.handleEvent({ type: 'read_ack', conversation_id: CONV, last_read_seq: 1, unread_count: 1 });
+    if (unseen) session.handleEvent(msg(3));
+
+    session.connection = online;
+    sent.length = 0;
+    session.handleOpen();
+    assert.deepEqual(sent.filter(e => e.type === 'read'), [
+      { type: 'read', conversation_id: CONV, up_to_seq: 2 },
+    ]);
+    session.handleEvent({ type: 'read_ack', conversation_id: CONV, last_read_seq: 2, unread_count: unseen });
+    assert.equal(conv.unread, unseen);
+    session.handleOpen();
+    assert.equal(sent.filter(e => e.type === 'read').length, 1);
+  });
+}
