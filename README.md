@@ -8,7 +8,7 @@
 - `services/storage/` — узлы реплицированного хранения MP3, воркер восстановления реплик и скрипт наполнения каталога (`seed`)
 - `infra/` — конфигурации инфраструктуры (балансировщик Nginx, SQL-схема и миграции PostgreSQL)
 - `docs/` — ТР (техрешение), архитектурные схемы и спецификации
-- `.github/` — CI/CD workflows, шаблоны задач и PR
+- `.github/` — шаблоны задач и PR. Автоматический CI не подключён.
 
 ---
 
@@ -21,7 +21,7 @@ Docker Compose одной командой разворачивает **полн
 - **2 взаимозаменяемых узла приложения (`app`, `scale: 2`)** — FastAPI с веб-интерфейсом мессенджера и аудиоплеера (Jinja2 + HTMX), аутентификацией по подписанным cookie, транзакционной доставкой сообщений через WebSocket, межузловым `/internal/deliver` и потоковой выдачей аудио с поддержкой `Range`;
 - **3 узла хранения (`storage`, `storage-2`, `storage-3`)** — внутреннее HTTP-хранилище неизменяемых MP3-реплик на изолированных Docker-томах с проверкой контрольных сумм SHA-256 и токенов ограждения;
 - **2 фоновых воркера (`worker`, `scale: 2`)** — обработка очереди `jobs` в PostgreSQL с арендой (`lease`) и токенами ограждения для автоматического восстановления потерянных реплик;
-- **Наполнение каталога (`seed`)** — одноразовая идемпотентная загрузка демо-трека в 2 реплики после готовности PostgreSQL и всех узлов хранения.
+- **Наполнение каталога (`seed`)** — одноразовая идемпотентная загрузка двух демотреков («Boysic Demo» и «Маяк») по две реплики каждого после готовности PostgreSQL и всех узлов хранения.
 
 ### 1. Настройка окружения и секретов
 
@@ -90,18 +90,28 @@ docker compose up -d
 
 ## Тестирование
 
-Чтобы фиктивные записи интеграционных тестов приложения (например, временные узлы и треки) не влияли на проверки работающего кластера, прогоны разделены так же, как в CI ([infra/ci-workflow-sample.yml](infra/ci-workflow-sample.yml)):
+[План проверок](docs/testplan.md) и [пример CI](infra/ci-workflow-sample.yml). Команды для Bash из корня проекта, Python 3.12, Node.js 22+, Docker Compose 2.24.4+. Для тестов используйте отдельную оболочку со стандартными настройками БД.
 
 ```bash
-# 1. Статические, модульные и контрактные тесты Python (без БД и Docker):
-pytest services/app/tests/ -v
+python -m pip install -r services/app/requirements-dev.txt
+# 1. Локально без подключения к работающему стенду
+unset DATABASE_URL TEST_DATABASE_URL
+export TEST_NGINX_URL=http://127.0.0.1:1 NGINX_URL=http://127.0.0.1:1
+python -m pytest services/app/tests/ --ignore=services/app/tests/test_infra.py --ignore=services/app/tests/test_e2e_and_chaos.py -k "not nginx_dynamic_scaling" -v
 
 # 2. Клиентские JS-тесты (Node.js 22+):
 node --test services/app/tests/js/*.test.mjs
 
 # 3. Тесты приложения, хранилища и межузлового восстановления на ОТДЕЛЬНОЙ PostgreSQL
 #    (не запускайте их поверх БД живого Compose-кластера; для тестов штатного JS-клиента нужен Node.js 22+):
-PG_TEST_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys_test"
+# Отдельные контейнеры, сеть, тома и порты. В Git Bash на Windows разделитель файлов — ;
+export COMPOSE_PROJECT_NAME=theboys_audit NGINX_PORT=18080
+export COMPOSE_FILE="docker-compose.yml:infra/compose.audit.yaml"
+if [[ "$OSTYPE" == msys* ]]; then export COMPOSE_FILE="docker-compose.yml;infra/compose.audit.yaml"; fi
+docker compose up -d --wait postgres
+# Один раз на новом томе
+docker compose exec -T postgres createdb -U theboys_user theboys_test
+PG_TEST_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:25432/theboys_test"
 
 # 3a. Применение миграций к отдельной тестовой БД (DATABASE_URL передаётся только миграциям):
 DATABASE_URL="$PG_TEST_URL" python -m infra.postgres.migrate apply
@@ -109,7 +119,7 @@ DATABASE_URL="$PG_TEST_URL" python -m infra.postgres.migrate apply
 # 3b. Общий набор тестов приложения, хранилища и двухпроцессных A/B сценариев
 #     (передаётся ТОЛЬКО TEST_DATABASE_URL — без экспорта DATABASE_URL, чтобы in-memory тесты не переключались на БД):
 TEST_DATABASE_URL="$PG_TEST_URL" \
-pytest services/app/tests/test_app_integration.py \
+python -m pytest services/app/tests/test_app_integration.py \
        services/app/tests/test_music_storage.py \
        services/app/tests/test_cross_node_concurrency.py \
        services/app/tests/test_cross_node_client_recovery.py \
@@ -118,22 +128,25 @@ pytest services/app/tests/test_app_integration.py \
 # 3c. Отдельный прогон live PostgreSQL тестов конкурентности и failover, требующих DATABASE_URL:
 DATABASE_URL="$PG_TEST_URL" \
 TEST_DATABASE_URL="$PG_TEST_URL" \
-pytest services/app/tests/test_cross_node_concurrency.py \
+python -m pytest services/app/tests/test_cross_node_concurrency.py \
        services/app/tests/test_failover_and_reconnection.py \
        -k "live_postgres" -v
 
+unset TEST_NGINX_URL NGINX_URL
 # 4. Инфраструктурные, E2E-, chaos-тесты и динамическое масштабирование на ЧИСТОМ стенде Compose:
-docker compose down -v
+# ВНИМАНИЕ! Удаляет все тома PostgreSQL и MP3 тестового проекта, включая theboys_test.
+# Только для одноразового стенда с указанным выше COMPOSE_FILE.
+docker compose -p theboys_audit down -v
 docker compose up -d --build
 docker compose wait seed
 
-TEST_DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys" \
-TEST_NGINX_URL="http://127.0.0.1:80" \
-NGINX_URL="http://127.0.0.1:80" \
-pytest services/app/tests/test_infra.py services/app/tests/test_e2e_and_chaos.py -v
+TEST_DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:25432/theboys" \
+TEST_NGINX_URL="http://127.0.0.1:18080" \
+NGINX_URL="http://127.0.0.1:18080" \
+python -m pytest services/app/tests/test_infra.py services/app/tests/test_e2e_and_chaos.py -v
 
-NGINX_URL="http://127.0.0.1:80" \
-pytest services/app/tests/test_failover_and_reconnection.py -k "nginx_dynamic_scaling" -v
+NGINX_URL="http://127.0.0.1:18080" \
+python -m pytest services/app/tests/test_failover_and_reconnection.py -k "nginx_dynamic_scaling" -v
 ```
 
 ---
@@ -150,7 +163,7 @@ pytest services/app/tests/test_failover_and_reconnection.py -k "nginx_dynamic_sc
    - Утверждённое ТР (`docs/tr.md`) в рамках локальных PR не меняется без предварительного согласования.
 3. **Фиксация изменений:** Пишите понятные коммиты на английском языке в формате Conventional Commits (`feat:`, `fix:`, `ci:`, `test:`).
 4. **Тестирование:**
-   - Запуск тестов: `pytest services/app/tests/ -v`.
+   - Запустите локальные проверки из раздела «Тестирование».
    - Перед созданием PR убедитесь, что тесты проходят и проект собирается в Docker.
 5. **Создание Pull Request:**
    - Откройте PR в ветку `main`.

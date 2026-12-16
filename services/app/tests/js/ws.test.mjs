@@ -39,3 +39,16 @@ test('client_msg_id создаётся и без crypto.randomUUID (сайт о�
   assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.notEqual(newClientMsgId(insecure), id);
 });
+
+test('stalled WebSocket handshake opens a fresh connection', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  globalThis.WebSocket = FakeSocket;
+  globalThis.location = { protocol: 'http:', host: 'localhost' };
+  const connection = new Connection({ onEvent() {}, onOpen() {}, onState() {} });
+  connection.start();
+  const first = connection.socket;
+  t.mock.timers.tick(3500);
+  assert.equal(connection.state, 'reconnecting');
+  t.mock.timers.tick(800);
+  assert.ok(connection.socket && connection.socket !== first);
+});

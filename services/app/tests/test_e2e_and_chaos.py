@@ -148,6 +148,113 @@ async def _register_and_login_cookie(client: "httpx.AsyncClient", login: str, pa
 # 1. End-to-End DoD User Journey, Boundary Cases & Security (TR Scenarios 1-6)
 # ============================================================================
 
+async def _wait_for_app_balance(url: str, timeout: float = 30.0):
+    """Probe the shared WS/API upstream through nginx after unpause."""
+    seen = set()
+    try:
+        async with asyncio.timeout(timeout), httpx.AsyncClient(
+            base_url=url, trust_env=False, timeout=3.0
+        ) as client:
+            while len(seen) < 2:
+                try:
+                    response = await client.get("/health")
+                    response.raise_for_status()
+                    health = response.json()
+                    if health.get("status") == "ok" and health.get("db_connected") and health.get("node_id"):
+                        seen.add(health["node_id"])
+                except httpx.HTTPError:
+                    # During fail_timeout nginx may still have no available peer.
+                    pass
+                if len(seen) < 2:
+                    await asyncio.sleep(0.25)
+    except TimeoutError:
+        pytest.fail(f"Expected two healthy app nodes via nginx within {timeout}s, saw {seen}")
+
+
+@pytest.mark.asyncio
+async def test_register_with_paused_app():
+    url = _require_live_nginx()
+    _require_docker_compose()
+    apps = _compose_ps_ids("app")
+    db_url = _get_db_url()
+    if len(apps) < 2 or not db_url:
+        pytest.skip("Requires two app containers and a test database")
+    conn = await _connect_pg(db_url)
+    logins = [f"reg_{uuid4().hex[:12]}" for _ in range(6)]
+    password = "ChaosPass_123!"
+
+    async def accounts():
+        rows = await conn.fetch("SELECT login, id FROM users WHERE login = ANY($1::text[])", logins)
+        return {row["login"]: row["id"] for row in rows}
+
+    async def create(login):
+        async with httpx.AsyncClient(base_url=url, trust_env=False, timeout=10) as client:
+            return await client.post("/api/register", json={"login": login, "password": password})
+
+    try:
+        await _wait_for_app_balance(url)
+        subprocess.run(["docker", "pause", apps[0]], check=True, timeout=15)
+        try:
+            await asyncio.sleep(20)
+            replies = await asyncio.gather(*(create(login) for login in logins))
+            assert [r.status_code for r in replies] == [201] * len(logins)
+            assert all(r.cookies.get("session") for r in replies)
+            expected = {login: r.json()["user"]["id"] for login, r in zip(logins, replies)}
+            assert await accounts() == expected
+        finally:
+            subprocess.run(["docker", "unpause", apps[0]], check=True, timeout=15)
+            await _wait_for_app_balance(url)
+        assert await accounts() == expected
+        assert (await create(logins[0])).status_code == 409
+    finally:
+        try:
+            await conn.execute("DELETE FROM users WHERE login = ANY($1::text[])", logins)
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_chaos_paused_app_ten_ws_handshakes():
+    url = _require_live_nginx()
+    _require_docker_compose()
+    apps = _compose_ps_ids("app")
+    db_url = _get_db_url()
+    if len(apps) < 2 or not db_url:
+        pytest.skip("Requires two app containers and a test database")
+    conn = await _connect_pg(db_url)
+    users = []
+    try:
+        async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+            for _ in range(10):
+                uid, cookie = await _register_and_login_cookie(
+                    client, f"ws_{uuid4().hex[:10]}", "ChaosPass_123!"
+                )
+                users.append((uid, cookie))
+                client.cookies.clear()
+
+        async def handshake(cookie):
+            headers = {"Origin": _get_origin(url), "Cookie": f"session={cookie}"}
+            async with _ws_connect(_get_ws_url(url), headers) as ws:
+                pong = await ws.ping()
+                await pong
+                await _recv_until(ws, lambda ev: ev.get("type") == "dialog_sync")
+
+        subprocess.run(["docker", "pause", apps[0]], check=True, timeout=15)
+        try:
+            await asyncio.sleep(16)
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                for _, cookie in users:
+                    group.create_task(handshake(cookie))
+        finally:
+            subprocess.run(["docker", "unpause", apps[0]], check=True, timeout=15)
+            await _wait_for_app_balance(url)
+    finally:
+        try:
+            await conn.execute("DELETE FROM users WHERE id = ANY($1::int[])", [u for u, _ in users])
+        finally:
+            await conn.close()
+
+
 @pytest.mark.asyncio
 async def test_e2e_dod_full_user_journey_and_security():
     """
@@ -247,19 +354,19 @@ async def test_e2e_dod_full_user_journey_and_security():
             catalog_resp = await alice_http.get("/api/tracks")
             assert catalog_resp.status_code == 200
             tracks = catalog_resp.json()
-            assert len(tracks) >= 1, "Catalog must return at least one seeded track"
-            target_track = tracks[0]
+            assert len(tracks) >= 2
+            target_track = next(t for t in tracks if t["title"] == "Boysic Demo")
             track_id = target_track["id"]
 
-            title_query = target_track["title"][:4].lower()
+            title_query = "dEmO"
             found_by_title = await alice_http.get("/api/tracks", params={"q": title_query})
             assert found_by_title.status_code == 200
             assert any(t["id"] == track_id for t in found_by_title.json())
 
-            artist_query = target_track["artist"][:4].lower()
+            artist_query = "\u0441\u0415\u0432"
             found_by_artist = await alice_http.get("/api/tracks", params={"q": artist_query})
             assert found_by_artist.status_code == 200
-            assert any(t["id"] == track_id for t in found_by_artist.json())
+            assert any(t["title"] == "\u041c\u0430\u044f\u043a" and t["artist"] == "\u0421\u0435\u0432\u0435\u0440" and t["id"] != track_id for t in found_by_artist.json())
 
             empty_resp = await alice_http.get("/api/tracks", params={"q": f"no_such_track_{suffix}"})
             assert empty_resp.status_code == 200
@@ -1030,7 +1137,7 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
             """
             SELECT node_id FROM replicas
             WHERE track_id = $1 AND status = 'active'
-            ORDER BY node_id;
+            ORDER BY id;
             """,
             track_id,
         )
@@ -1064,6 +1171,18 @@ async def test_chaos_storage_node_failure_failover_and_auto_repair():
             assert head_resp.status_code == 206
             head_bytes = head_resp.content
             assert head_bytes == full_audio[:1000]
+
+            # A paused container accepts TCP but never returns headers.
+            subprocess.run(["docker", "compose", "pause", victim_service], check=True, timeout=15)
+            try:
+                paused = await client.get(
+                    f"/api/tracks/{track_id}/stream", headers={"Range": "bytes=0-999"}
+                )
+                catalog = await client.get("/api/tracks")
+                assert (paused.status_code, catalog.status_code) == (206, 200)
+                assert paused.content == head_bytes
+            finally:
+                subprocess.run(["docker", "compose", "unpause", victim_service], check=True, timeout=15)
 
             # Inject failure: stop one storage container holding a replica
             stop_proc = subprocess.run(

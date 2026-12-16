@@ -1,0 +1,10 @@
+services:
+  postgres:
+    container_name: theboys_audit_postgres
+    ports: !override
+      - "127.0.0.1:25432:5432"
+  nginx:
+    container_name: theboys_audit_nginx
+  app:
+    environment:
+      ALLOWED_ORIGINS: http://127.0.0.1:18080,http://localhost:18080

@@ -96,15 +96,7 @@ def get_user_connections(target_app: FastAPI | None = None) -> dict[int, set[UUI
 replica_failures: dict[str, float] = db.memory.replica_failures
 
 
-def mark_replica_failure(endpoint_url: str, node_id: str | None = None, track_id: UUID | str | None = None) -> None:
-    db.mark_replica_failure_sync(track_id=track_id, node_id=node_id, endpoint_url=endpoint_url)
-
-
-def get_replica_penalty(endpoint_url: str, node_id: str | None = None) -> float:
-    return db.get_replica_penalty(endpoint_url=endpoint_url, node_id=node_id)
-
 incoming_event_adapter = TypeAdapter(ClientIncomingEvent)
-outgoing_event_adapter = TypeAdapter(ServerOutgoingEvent)
 
 
 def get_allowed_origins() -> set[str]:
@@ -317,7 +309,16 @@ def _set_auth_cookie(response: Response, user_id: int):
 
 
 @app.post("/api/register", status_code=status.HTTP_201_CREATED)
-async def register(body: Credentials, response: Response):
+async def register(
+    body: Credentials,
+    response: Response,
+    started: Annotated[float | None, Header(alias="X-Proxy-Started")] = None,
+):
+    # nginx buffers the body and reuses the original timestamp for its single retry.
+    # A resumed process must not create an account from an abandoned request.
+    deadline = started + 5.0 if started is not None else None
+    if deadline is not None and time.time() >= deadline:
+        return JSONResponse({"code": "REGISTRATION_TIMEOUT", "message": "Проверьте вход с теми же данными."}, status_code=503)
     login = body.login.strip()
     if not login or len(login) > 64 or not body.password:
         return JSONResponse({"code": "INVALID_INPUT", "message": "Логин должен быть непустым и не длиннее 64 символов."}, status_code=422)
@@ -328,6 +329,8 @@ async def register(body: Credentials, response: Response):
 
     hashed = hash_password(body.password)
     try:
+        if deadline is not None and time.time() >= deadline:
+            return JSONResponse({"code": "REGISTRATION_TIMEOUT", "message": "Проверьте вход с теми же данными."}, status_code=503)
         user = await db.create_user(login, hashed)
     except (UserAlreadyExistsError, asyncpg.UniqueViolationError):
         return JSONResponse({"code": "LOGIN_TAKEN", "message": "Логин уже занят."}, status_code=409)
@@ -393,8 +396,6 @@ async def stream_track(track_id: str, request: Request, range: str | None = Head
 
     # 1. Look up active replicas on live storage nodes (TR: Scenario 3, Scenario 7)
     replicas = await db.get_track_replicas(tid)
-    # Sort replicas so that healthy replicas without recent failures are prioritized (TR: Scenario 7)
-    replicas = sorted(replicas, key=lambda rep: get_replica_penalty(rep["endpoint_url"].rstrip("/")))
     headers = {"Accept-Ranges": "bytes"}
     if range:
         headers["Range"] = range
@@ -403,10 +404,10 @@ async def stream_track(track_id: str, request: Request, range: str | None = Head
     for rep in replicas:
         endpoint = rep["endpoint_url"].rstrip("/")
         blob_url = f"{endpoint}/blobs/{tid}"
-        client = httpx.AsyncClient(timeout=httpx.Timeout(connect=3.0, read=30.0, write=5.0, pool=5.0))
+        client = httpx.AsyncClient(timeout=httpx.Timeout(1.5, read=4.0))
         try:
             req = client.build_request("GET", blob_url, headers={**headers, "X-Internal-Secret": INTERNAL_SECRET})
-            resp = await client.send(req, stream=True)
+            resp = await asyncio.wait_for(client.send(req, stream=True), timeout=1.5)
             if resp.status_code in (200, 206, 416):
                 await db.clear_replica_failure(tid, node_id=rep.get("node_id"), endpoint_url=endpoint)
                 out_headers = {
@@ -592,6 +593,9 @@ async def deliver_internal(
 # Inter-node Dispatch Helper
 # ---------------------------------------------------------------------------
 
+_delivery_tasks: set[asyncio.Task] = set()
+
+
 async def _dispatch_to_sessions(
     members: tuple[int, int],
     event: ServerOutgoingEvent,
@@ -620,7 +624,7 @@ async def _dispatch_to_sessions(
                     try:
                         await ws.send_text(event.model_dump_json())
                     except Exception:
-                        pass
+                        logger.exception("Local delivery failed for connection %s", conn_id)
         else:
             remote_by_node.setdefault(node, []).append(
                 DeliveryTarget(user_id=target_uid, connection_id=conn_id)
@@ -628,24 +632,28 @@ async def _dispatch_to_sessions(
 
     # Deliver to remote nodes asynchronously
     for remote_node, targets in remote_by_node.items():
-        asyncio.create_task(_send_remote_deliver(remote_node, targets, event))
+        task = asyncio.create_task(_send_remote_deliver(remote_node, targets, event))
+        _delivery_tasks.add(task)
+        task.add_done_callback(_delivery_tasks.discard)
 
 
 async def _send_remote_deliver(node_id: str, targets: list[DeliveryTarget], event: ServerOutgoingEvent):
-    endpoint = await db.get_node_endpoint(node_id)
-    if not endpoint:
-        return
-    url = f"{endpoint.rstrip('/')}/internal/deliver"
-    payload = InternalDeliverRequest(targets=targets, event=event).model_dump(mode="json")
     try:
+        endpoint = await db.get_node_endpoint(node_id)
+        if not endpoint:
+            logger.warning("Missing delivery endpoint for %s", node_id)
+            return
+        url = f"{endpoint.rstrip('/')}/internal/deliver"
+        payload = InternalDeliverRequest(targets=targets, event=event).model_dump(mode="json")
         async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
-            await client.post(
+            response = await client.post(
                 url,
                 json=payload,
                 headers={"X-Internal-Secret": INTERNAL_SECRET},
             )
-    except Exception as exc:
-        logger.debug("Inter-node delivery to %s failed: %s", node_id, exc)
+            response.raise_for_status()
+    except Exception:
+        logger.exception("Inter-node delivery to %s failed", node_id)
 
 
 # ---------------------------------------------------------------------------
@@ -825,7 +833,11 @@ async def websocket_endpoint(websocket: WebSocket):
                             payload=TrackPayload(**msg_payload) if event.kind == "track" else TextPayload(**msg_payload),
                             created_at=created_at,
                         )
-                        await _dispatch_to_sessions(members, chat_msg, skip_conn_id=connection_id, source_app=websocket.app)
+                        try:
+                            await _dispatch_to_sessions(members, chat_msg, skip_conn_id=connection_id, source_app=websocket.app)
+                        except Exception:
+                            # The message was already committed and acknowledged.
+                            logger.exception("Dispatch failed after ACK for %s", event.client_msg_id)
 
                 except Exception as exc:
                     err = ServerErrorMessage(

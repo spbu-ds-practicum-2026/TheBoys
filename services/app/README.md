@@ -26,7 +26,10 @@
 
 ### Локальный запуск из корня репозитория
 ```bash
-# Обязательно задайте внутренний секрет кластера и секрет сессий:
+# Python 3.12. Для аудио нужны доступные из процесса app адреса storage и общий INTERNAL_SECRET.
+python -m pip install -r services/app/requirements-dev.txt
+export DATABASE_URL="postgresql://theboys_user:theboys_secret_pass@127.0.0.1:5432/theboys"
+python -m infra.postgres.migrate apply
 export INTERNAL_SECRET="your-cluster-internal-secret"
 export SESSION_SECRET="your-user-session-cookie-secret"
 uvicorn services.app.main:app --host 0.0.0.0 --port 8000 --reload
@@ -35,10 +38,11 @@ uvicorn services.app.main:app --host 0.0.0.0 --port 8000 --reload
 ### Запуск тестов
 ```bash
 # Установка dev-зависимостей:
-pip install -r services/app/requirements-dev.txt
+python -m pip install -r services/app/requirements-dev.txt
 
 # Запуск тестов контрактов:
-pytest services/app/tests/ -v
+unset DATABASE_URL TEST_DATABASE_URL
+TEST_NGINX_URL=http://127.0.0.1:1 NGINX_URL=http://127.0.0.1:1 python -m pytest services/app/tests/ --ignore=services/app/tests/test_infra.py --ignore=services/app/tests/test_e2e_and_chaos.py -k "not nginx_dynamic_scaling" -v
 ```
 
 ---
@@ -58,7 +62,7 @@ pytest services/app/tests/ -v
      ```
   3. **Порог свежести:** Сессия считается свежей, пока `now() - last_seen <= 30 секунд`.
   4. При штатном отключении сессия удаляется: `DELETE FROM sessions WHERE connection_id = :connection_id`. Если узел упал или оборвалась связь без FIN-пакета, сессия автоматически перестает считаться свежей по истечении 30 секунд.
-  *(В режиме contract verification stub сокет регистрируется в in-memory реестре active_connections, а запись в PostgreSQL подключается на этапе интеграции с БД).*
+  Активные соединения хранятся в памяти узла, сведения о сессиях регистрируются в PostgreSQL.
 
 ---
 
@@ -265,7 +269,7 @@ pytest services/app/tests/ -v
 
 - **Эндпоинт:** `POST /internal/deliver`
 - **Авторизация:** Заголовок `X-Internal-Secret: <INTERNAL_SECRET>`. Сравнение выполняется криптографически безопасно через `hmac.compare_digest`.
-- **Таймаут вызова:** настраивается клиентом вызова (по умолчанию 3-5 секунд).
+- Таймаут HTTP-клиента внутренней доставки составляет 3 секунды на операцию.
 
 ### 2.1. Формат запроса (`InternalDeliverRequest`)
 ```json
@@ -331,8 +335,7 @@ pytest services/app/tests/ -v
 
 3. **Счётчик непрочитанных сообщений (Технический сценарий 5 ТР, п. 5):**
    - Счётчики всех диалогов пользователя считаются одним агрегирующим запросом — и для списка диалогов, и для ответа на `ping`. Собственные сообщения пользователя в счётчик не входят.
-   - **Согласование структуры схемы (`conversation_reads` vs `conversation_members`):**
-     В ТР и ранних набросках упоминалась сущность участников диалога. В утвержденной реляционной схеме PostgreSQL (`infra/postgres/init.sql`) каждый диалог строго парный (`conversations.user1_id`, `conversations.user2_id`), а позиции прочтения вынесены в нормализованную таблицу `conversation_reads(conversation_id, user_id, last_read_seq)`.
+   Пара участников задана полями `conversations.user1_id` и `user2_id`. Позиции хранятся в `conversation_reads`.
    - Запрос подсчёта непрочитанных для схемы с `conversation_reads`:
      ```sql
      SELECT c.id AS conversation_id,
@@ -349,7 +352,6 @@ pytest services/app/tests/ -v
      WHERE :current_user_id IN (c.user1_id, c.user2_id)
      GROUP BY c.id, c.last_seq;
      ```
-   *(Альтернативный вариант для модели со связующей таблицей `conversation_members` использует JOIN по `cm.conversation_id` и `cm.last_read_seq`; на этапе интеграции с PostgreSQL используется запрос выше с `conversation_reads`).*
 
 4. **Алгоритм восстановления после обрыва связи (Пользовательский сценарий 7, технический сценарий 6 ТР «Потеря соединения»):**
    1. Клиент отображает плашку «Переподключение…», а новые сообщения помечает статусом «отправляется».

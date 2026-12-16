@@ -25,6 +25,7 @@ export class Session {
     this.stateListeners = new Set();
     this.currentId = null;      // диалог, открытый сейчас в разделе «Чаты»
     this.inflight = new Set();  // запросы sync, на которые ещё нет ответа
+    this.pendingReads = new Map();
     this.reloading = false;
     this.sendRetries = new Map(); // client_msg_id -> { attempts, timer }
   }
@@ -64,7 +65,9 @@ export class Session {
   // После обрыва: заново открыть окно, повторить неподтверждённые, прочитанные позиции и сверку.
   handleOpen() {
     this.inflight.clear();
-    this.store.resetReadPositions();
+    for (const [conversation_id, up_to_seq] of this.pendingReads) {
+      this.connection.send({ type: 'read', conversation_id, up_to_seq });
+    }
     for (const item of this.store.unconfirmed()) this.transmit(item);
     this.connection.send({ type: 'ping' });
     this.reloadConversations();
@@ -86,10 +89,15 @@ export class Session {
       case 'dialog_sync': {
         const { needReload, forward } = this.store.applyDialogSync(event.dialogs);
         if (needReload) this.reloadConversations();
+        const current = this.store.get(this.currentId);
+        if (current && !current.loaded) this.openConversation(current.id);
         for (const id of forward) this.syncForward(this.store.get(id));
         break;
       }
       case 'read_ack':
+        if (event.last_read_seq >= this.pendingReads.get(event.conversation_id)) {
+          this.pendingReads.delete(event.conversation_id);
+        }
         if (this.store.applyReadAck(event).needReload) this.reloadConversations();
         break;
       case 'error':
@@ -171,9 +179,10 @@ export class Session {
     if (!conv || conv.id !== this.currentId) return;
     const position = this.store.readPosition(conv);
     if (position === null) return;
-    if (this.connection.send({ type: 'read', conversation_id: conv.id, up_to_seq: position })) {
-      this.store.markReadSent(conv, position);
-    }
+    const up_to_seq = Math.max(position, this.pendingReads.get(conv.id) ?? 0);
+    this.pendingReads.set(conv.id, up_to_seq);
+    this.store.markReadSent(conv, up_to_seq);
+    this.connection.send({ type: 'read', conversation_id: conv.id, up_to_seq });
   }
 
   // Найти собеседника по логину: узел сразу открывает диалог — существующий или новый (ТР, сценарий 4, п. 1).

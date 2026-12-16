@@ -69,7 +69,7 @@ async def test_seed_publishes_two_ranked_replicas_and_keeps_pair(storage_db, mon
         ),
     ))
     with pytest.raises(httpx.HTTPStatusError):
-        await seed_demo.main()
+        await seed_demo.seed_track("demo.mp3", "Boysic Demo", "Boysic", 24)
     assert len(files) == 1
     assert await pool.fetchval("SELECT count(*) FROM tracks") == 0
     assert await pool.fetchval("SELECT count(*) FROM replicas") == 0
@@ -78,7 +78,7 @@ async def test_seed_publishes_two_ranked_replicas_and_keeps_pair(storage_db, mon
     if offline_first_holder:
         await pool.execute("UPDATE node_registry SET status='dead' WHERE node_id=$1", first_holder)
     fail_second_write = False
-    await seed_demo.main()
+    await seed_demo.seed_track("demo.mp3", "Boysic Demo", "Boysic", 24)
     track = await pool.fetchval("SELECT id FROM tracks")
     candidates = ("storage", "storage-2", "storage-3")
     if offline_first_holder:
@@ -92,9 +92,9 @@ async def test_seed_publishes_two_ranked_replicas_and_keeps_pair(storage_db, mon
     assert set(files) == expected
     monkeypatch.setenv("NODE_ID", next(node for node in candidates if node not in expected))
     expected_visible_tracks = 1
-    await seed_demo.main()
+    await seed_demo.seed_track("demo.mp3", "Boysic Demo", "Boysic", 24)
     await pool.execute("UPDATE replicas SET status = 'lost' WHERE track_id = $1", track)
-    await seed_demo.main()
+    await seed_demo.seed_track("demo.mp3", "Boysic Demo", "Boysic", 24)
     assert set(files) == expected
     rows = await pool.fetch("SELECT node_id FROM replicas WHERE status = 'active'")
     assert {row["node_id"] for row in rows} == expected
@@ -338,7 +338,7 @@ async def test_hash_placement_selects_explicit_distinct_pairs_for_fixed_tracks(s
                 with_name=lambda _name: SimpleNamespace(read_bytes=lambda: data),
             ),
         )
-        await seed_demo.main()
+        await seed_demo.seed_track("demo.mp3", "Boysic Demo", "Boysic", 24)
         exists = await pool.fetchval("SELECT true FROM tracks WHERE id = $1", expected_tid)
         assert exists is True, f"Expected fixed track ID {expected_tid} to be inserted into tracks"
 

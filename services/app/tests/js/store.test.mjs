@@ -128,7 +128,7 @@ test('read_ack задаёт точный счётчик', () => {
   assert.equal(store.get(CONV).unread, 0);
 });
 
-test('прочитанная позиция — конец окна, повторно не отправляется, после переподключения отправляется снова', () => {
+test('прочитанная позиция отправляется один раз при каждом продвижении окна', () => {
   const store = makeStore();
   store.applyHistory(CONV, [msg(1), msg(2)], false);
   const conv = store.get(CONV);
@@ -138,8 +138,7 @@ test('прочитанная позиция — конец окна, повто�
   store.applyMessage(msg(3), true);
   assert.equal(store.readPosition(conv), 3);
   store.markReadSent(conv, 3);
-  store.resetReadPositions();
-  assert.equal(store.readPosition(conv), 3);
+  assert.equal(store.readPosition(conv), null);
 });
 
 test('позиция прочтения не перепрыгивает через пропуск', () => {

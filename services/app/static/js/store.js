@@ -205,11 +205,6 @@ export class Store {
     conv.reportedRead = Math.max(conv.reportedRead, seq);
   }
 
-  // После переподключения прочитанные позиции повторяются.
-  resetReadPositions() {
-    for (const conv of this.convs.values()) conv.reportedRead = 0;
-  }
-
   queueSend(conversationId, kind, wirePayload, payload, clientMsgId) {
     const conv = this.convs.get(conversationId);
     if (!conv) return null;
@@ -242,7 +237,7 @@ export class Store {
   // Что показывать в окне диалога: сообщения окна по seq, затем ожидающие.
   timeline(conv) {
     const sent = conv.messages.map((m) => ({ ...m, state: 'ok', own: m.senderId === this.selfId }));
-    const waiting = conv.pending.map((p) => ({
+    const waiting = conv.pending.filter(p => !p.seq || p.seq > this.windowEnd(conv)).map((p) => ({
       seq: p.seq, senderId: this.selfId, clientMsgId: p.clientMsgId, kind: p.kind,
       payload: p.payload, createdAt: p.createdAt, state: p.status, own: true,
     }));

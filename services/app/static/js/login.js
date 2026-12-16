@@ -5,8 +5,10 @@ import { api } from './api.js';
 const form = document.getElementById('auth-form');
 const errorBox = document.getElementById('auth-error');
 
+const UNCERTAIN = 'Не удалось подтвердить регистрацию. Попробуйте войти с теми же данными. Если вход не удастся, повторите регистрацию.';
+
 const MESSAGES = {
-  LOGIN_TAKEN: 'Логин уже занят. Выберите другой.',
+  LOGIN_TAKEN: 'Логин уже занят. Если вы уже регистрировались, попробуйте войти с теми же данными.',
   INVALID_CREDENTIALS: 'Неверный логин или пароль.',
 };
 
@@ -30,9 +32,13 @@ form.addEventListener('submit', async (event) => {
       location.href = '/music';
       return;
     }
+    if (mode === 'register' && response.status >= 500) {
+      errorBox.textContent = UNCERTAIN;
+      return;
+    }
     errorBox.textContent = MESSAGES[response.data?.code] ?? response.data?.message ?? 'Не удалось выполнить запрос.';
   } catch {
-    errorBox.textContent = 'Нет связи с сервером.';
+    errorBox.textContent = mode === 'register' ? UNCERTAIN : 'Нет связи с сервером.';
   } finally {
     buttons.forEach((button) => { button.disabled = false; });
   }
